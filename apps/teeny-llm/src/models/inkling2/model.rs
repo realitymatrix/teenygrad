@@ -60,7 +60,6 @@ use super::kernels::{
     expert_gemv_nvfp4::{ExpertGemvNvfp4Op, QuantRowsQ8Op},
     gated_mul::GatedMulOp,
     l2_clip::ScaledL2ClipOp,
-    mix::MessageMixOp,
     norm::{RmsNormOp, UnweightedRmsNormOp},
     rel_bias::RelBiasFusedOp,
     router::TopKRouterOp,
@@ -72,7 +71,10 @@ use super::kernels::{
     swiglu::SwigluOp,
 };
 use super::runner::Quant;
-use crate::kernels::linear::{I8_LANES, LANES, Linear4Bf16Op, LinearLanesBf16Op, LinearLanesI8Op};
+use crate::kernels::linear::{
+    I8_LANES, LANES, Linear4Bf16Op, LinearLanesBf16Op, LinearLanesI8Op, LinearLanesI8VnniOp,
+    vnni_i8_linears,
+};
 use crate::kernels::linear_ime as ime;
 
 fn wrap(like: &SymTensor, node_id: usize, shape: Shape) -> SymTensor {
@@ -84,7 +86,7 @@ fn wrap(like: &SymTensor, node_id: usize, shape: Shape) -> SymTensor {
     }
 }
 
-fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
+pub fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
     assert_eq!(a.shape, b.shape, "add: operand shapes differ");
     let shape = a.shape.clone();
     let node_id =
@@ -104,7 +106,7 @@ fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
 /// per output row at load: half the bytes again. A projection too narrow
 /// for whole blocks of lanes (24 outputs) keeps the lanes-along-`K` kernel and its
 /// `weight_bf16` slot.
-fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n: usize) -> SymTensor {
+pub fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n: usize) -> SymTensor {
     // INKLING2_BF16_LINEARS keeps the exact bf16 weights, to compare against.
     let int8 = std::env::var_os("INKLING2_BF16_LINEARS").is_none();
     // INKLING2_IME=1 runs the int8 linears on the K3's A100 matrix engine, with int8
@@ -117,6 +119,10 @@ fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n: usi
             &[x],
             None,
         )
+    } else if int8 && n.is_multiple_of(I8_LANES) && k.is_multiple_of(16) && vnni_i8_linears() {
+        // int8 activations, quantised per 16-element block as the experts' are.
+        x.record_named(CustomData::new(QuantRowsQ8Op::<D>::new(k)), &[], None)
+            .record_named(CustomData::new(LinearLanesI8VnniOp::<D>::new(k, n)), &[], None)
     } else if int8 && n.is_multiple_of(I8_LANES) && k.is_multiple_of(4) {
         x.record_named(CustomData::new(LinearLanesI8Op::<D>::new(k, n)), &[], None)
     } else if n.is_multiple_of(LANES) {
@@ -501,7 +507,7 @@ pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
         scale: (hd as f32).powf(-0.5),
     };
     let attn = q.record_named(
-        CustomData::new(SinkAttentionOp::<D>::new(spec, past_len)),
+        CustomData::new(SinkAttentionOp::<D>::new(spec, past_len, cfg.rel_extent)),
         &[&k, &v, k_cache, v_cache, &bias, &sinks],
         None,
     );
@@ -559,7 +565,12 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
     let _a = name_scope("attn_res");
     // The reference norms the stack once; normalising the committed states and the
     // partial separately is the same, since the norm is per row.
+    // The block attention normalises its own inputs where it can (`fused_norm`).
+    let fused = super::kernels::block_attn::fused_norm();
     let norm = |x: &SymTensor| {
+        if fused {
+            return x.clone();
+        }
         x.record_named(
             CustomData::new(UnweightedRmsNormOp::<D>::new(cfg.hidden_size)),
             &[],
@@ -576,7 +587,7 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
         .map(|q| {
             let _g = name_scope(format!("{name}_{q}"));
             normed.record_named(
-                CustomData::new(BlockAttnOp::<D>::new(n_states, cfg.hidden_size, queries, q)),
+                CustomData::new({ let mut op = BlockAttnOp::<D>::new(n_states, cfg.hidden_size, queries, q); op.norm_inputs = fused; op }),
                 &[&normed_partial],
                 None,
             )
@@ -616,7 +627,12 @@ pub fn build_messages<D: FloatBytes + Send + Sync + 'static>(
     let _a = name_scope("cross_pass");
     let hid = cfg.hidden_size;
     let rows = 2 * (cfg.loop_config.core_end - cfg.loop_config.core_start);
+    // The block attention normalises its own inputs where it can (`fused_norm`).
+    let fused = super::kernels::block_attn::fused_norm();
     let norm = |x: &SymTensor| {
+        if fused {
+            return x.clone();
+        }
         x.record_named(
             CustomData::new(UnweightedRmsNormOp::<D>::new(hid)),
             &[],
@@ -641,7 +657,7 @@ pub fn build_messages<D: FloatBytes + Send + Sync + 'static>(
             // carries which checkpoint tensor the loader must put there.
             let _g = name_scope(format!("{tensor}_{loop_layer}_{i}"));
             normed.record_named(
-                CustomData::new(BlockAttnOp::<D>::new(n_states, hid, rows, *row)),
+                CustomData::new({ let mut op = BlockAttnOp::<D>::new(n_states, hid, rows, *row); op.norm_inputs = fused; op }),
                 &[&normed_partial],
                 None,
             )
@@ -692,6 +708,7 @@ pub fn build_controller<D: FloatBytes + Send + Sync + 'static>(
     which: &str,
     hidden: &SymTensor,
     message: &SymTensor,
+    blend: Option<&SymTensor>,
 ) -> SymTensor {
     let _c = name_scope("controllers");
     let _w = name_scope(which);
@@ -706,11 +723,20 @@ pub fn build_controller<D: FloatBytes + Send + Sync + 'static>(
         &[message],
         None,
     );
-    hidden.record_named(
-        CustomData::new(ControllerApplyOp::<D>::new(hid, rank)),
-        &[message, &g],
-        None,
-    )
+    // With `blend` (the loop's `msg_scale`) the apply also mixes its output back into
+    // `hidden`, `(1 - s) * hidden + s * out`, in the same launch.
+    match blend {
+        Some(s) => hidden.record_named(
+            CustomData::new(ControllerApplyOp::<D>::blended(hid, rank)),
+            &[message, &g, s],
+            None,
+        ),
+        None => hidden.record_named(
+            CustomData::new(ControllerApplyOp::<D>::new(hid, rank)),
+            &[message, &g],
+            None,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -840,19 +866,6 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
         }
     };
 
-    // `lerp(a, b, s)` as `(1 - s) * a + s * b`, which is exactly what the controller's
-    // own combine kernel computes when both of its gates are the same tensor.
-    // The combine takes four distinct inputs. Recording `s` twice would give the node
-    // the same edge twice and it would arrive with three, so the second gate is a
-    // separate node: an identity scale, one elementwise pass over `hidden` floats.
-    let lerp = |a: &SymTensor, b: &SymTensor, s: &SymTensor| {
-        let s2 = s.record_named(CustomData::new(ScaleOp::<D>::new(1.0)), &[], None);
-        a.record_named(
-            CustomData::new(MessageMixOp::<D>::default()),
-            &[b, s, &s2],
-            None,
-        )
-    };
     let gated: Vec<SymTensor> = match inputs.messages {
         None => qkv,
         // The checkpoint names the query controller `attn`, not `q`.
@@ -860,11 +873,7 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
             .iter()
             .enumerate()
             .map(|(i, which)| {
-                let g = build_controller::<D>(cfg, which, &qkv[i], msgs[i]);
-                match inputs.msg_scale {
-                    Some(s) => lerp(&qkv[i], &g, s),
-                    None => g,
-                }
+                build_controller::<D>(cfg, which, &qkv[i], msgs[i], inputs.msg_scale)
             })
             .collect(),
     };
@@ -895,18 +904,22 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
         window,
         inputs.bias_width,
     );
-    let h = {
+    // Away from a block boundary the convolution adds the layer input itself.
+    let residual = {
         let _g = name_scope("attn_sconv");
-        inputs.attn_hist.record_named(
-            CustomData::new(SconvOp::<D>::new(hid, cfg.sconv_kernel_size)),
-            &[&attn.out],
-            None,
-        )
-    };
-    let residual = if is_boundary {
-        h.clone()
-    } else {
-        add(inputs.x, &h)
+        if is_boundary {
+            inputs.attn_hist.record_named(
+                CustomData::new(SconvOp::<D>::new(hid, cfg.sconv_kernel_size)),
+                &[&attn.out],
+                None,
+            )
+        } else {
+            inputs.attn_hist.record_named(
+                CustomData::new(SconvOp::<D>::with_post(hid, cfg.sconv_kernel_size, Post::Residual)),
+                &[&attn.out, inputs.x],
+                None,
+            )
+        }
     };
 
     let m = build_attn_res::<D>(
@@ -921,26 +934,23 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
     let m = match inputs.messages {
         None => m,
         Some(msgs) => {
-            let g = build_controller::<D>(cfg, "mlp", &m, msgs[3]);
-            match inputs.msg_scale {
-                Some(s) => lerp(&m, &g, s),
-                None => g,
-            }
+            build_controller::<D>(cfg, "mlp", &m, msgs[3], inputs.msg_scale)
         }
     };
     let m = build_norm::<D>("mlp_norm", &m, hid);
     let routed = build_router::<D>(cfg, &m);
     let moe = build_moe::<D>(cfg, &m, &routed, Some(super::runner::quant_of(cfg, layer)));
-    let m_conv = {
+    // The convolution adds the residual stream itself.
+    let out = {
         let _g = name_scope("mlp_sconv");
         inputs.mlp_hist.record_named(
-            CustomData::new(SconvOp::<D>::new(hid, cfg.sconv_kernel_size)),
-            &[&moe],
+            CustomData::new(SconvOp::<D>::with_post(hid, cfg.sconv_kernel_size, Post::Residual)),
+            &[&moe, &residual],
             None,
         )
     };
     Layer {
-        out: add(&residual, &m_conv),
+        out,
         k: attn.k,
         v: attn.v,
         // The four convolution states, in the order State::conv holds them: the key
@@ -1000,6 +1010,18 @@ pub fn build_head<D: FloatBytes + Send + Sync + 'static>(
     n_states: usize,
     mup_width_multiplier: f64,
 ) -> SymTensor {
+    build_head_parts::<D>(cfg, x, block_states, n_states, mup_width_multiplier).1
+}
+
+/// [`build_head`]'s normed hidden state (the input of the unembedding, which the
+/// speculative draft model reads as the target's last layer visit) and its logits.
+pub fn build_head_parts<D: FloatBytes + Send + Sync + 'static>(
+    cfg: &Inkling2TextConfig,
+    x: &SymTensor,
+    block_states: &SymTensor,
+    n_states: usize,
+    mup_width_multiplier: f64,
+) -> (SymTensor, SymTensor) {
     // One last block-attention residual before the norm, with its own query:
     // `TextModel.forward` ends `hidden = self.final_input(block_states, hidden)[0]`.
     // Skipping it feeds the head a hidden state the model never produces.
@@ -1016,10 +1038,11 @@ pub fn build_head<D: FloatBytes + Send + Sync + 'static>(
         &[],
         None,
     );
-    match cfg.final_logit_softcapping {
+    let logits = match cfg.final_logit_softcapping {
         Some(cap) => {
             scaled.record_named(CustomData::new(SoftcapOp::<D>::new(cap as f32)), &[], None)
         }
         None => scaled,
-    }
+    };
+    (x, logits)
 }

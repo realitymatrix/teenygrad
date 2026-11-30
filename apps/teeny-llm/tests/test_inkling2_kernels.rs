@@ -20,7 +20,7 @@
 
 #![cfg(all(
     feature = "inkling2",
-    any(feature = "cuda", feature = "qemu", feature = "riscv")
+    any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu")
 ))]
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -29,8 +29,9 @@ use teeny_core::graph::{CustomData, CustomOp, DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_llm::kernels::linear::{
-    Linear4Bf16Op, Linear4Op, LinearLanesBf16Op, LinearLanesI8Op, interleave_lanes,
-    pack_bf16_halves, quantize_lanes_i8,
+    Linear4Bf16Op, Linear4Op, LinearLanesBf16Op, LinearLanesI8Op, LinearLanesI8VnniOp,
+    interleave_lanes, flip_lanes_i8, pack_bf16_halves, quantize_lanes_i8, signed_i8_linears,
+    vnni_lanes_i8, vnni_lanes_layout,
 };
 use teeny_llm::models::inkling2::kernels::{
     attention::{AttentionSpec, PastLen, SinkAttentionOp},
@@ -44,7 +45,8 @@ use teeny_llm::models::inkling2::kernels::{
     expert_gather_nvfp4::ExpertGatherNvfp4Op,
     expert_gemv_mxfp8::ExpertGemvMxfp8Op,
     expert_gemv_nvfp4::{
-        ExpertGemvNvfp4Op, QuantRowsQ8Op, ROWS, byte_scale_rows, interleave_row_bytes,
+        ExpertGemvNvfp4Op, QuantRowsQ8Op, ROWS, byte_scale_rows, vnni_experts, interleave_row_bytes,
+        vnni_interleave,
         interleave_rows,
     },
     gated_mul::GatedMulOp,
@@ -979,7 +981,7 @@ fn run_sink_attention(c: &AttnCase, sinks: &[f32], seed: u64) -> (Vec<f32>, Vec<
         scale: (c.hd as f32).powf(-0.5),
     };
     let got = g.run(
-        SinkAttentionOp::<f32>::new(spec, past),
+        SinkAttentionOp::<f32>::new(spec, past, 1 << 20),
         &[&kn_in, &vn_in, &kc_in, &vc_in, &b_in, &s_in],
         &[&q, &kn, &vn, &kc_full, &vc_full, &bias, sinks],
         &[],
@@ -1094,7 +1096,7 @@ fn test_bias_changes_the_attention() {
         scale: (c.hd as f32).powf(-0.5),
     };
     let got = g.run(
-        SinkAttentionOp::<f32>::new(spec, past),
+        SinkAttentionOp::<f32>::new(spec, past, 1 << 20),
         &[&kn_in, &vn_in, &kc_in, &vc_in, &b_in, &s_in],
         &[&q, &kn, &vn, &kc, &vc, &bias, &sinks],
         &[],
@@ -2318,6 +2320,11 @@ fn run_gemv_nvfp4(
 ) -> Vec<f32> {
     let xq = OneOp::new(&[t, k]).run(QuantRowsQ8Op::<f32>::new(k), &[], &[x], &[]);
     let w_r = interleave_row_bytes(words, e, n, k / 2, ROWS);
+    let w_r = if vnni_experts() {
+        vnni_interleave(&w_r, e, n, k)
+    } else {
+        w_r
+    };
     let s_r = scales;
     let g = OneOp::new(&[t, k + k / 16]);
     let ids = g.input(&[t, 2 * top_k]);
@@ -2502,7 +2509,15 @@ fn test_int8_lanes_linear_matches_the_f32_linear_on_dequantised_weights() {
     let w = values(n * k, 621);
     let buf = quantize_lanes_i8(&w, n, k).expect("int8 quantise");
     // What the kernel should see: each weight rounded to its row's int8 grid.
-    let scales = &buf[n * k / 4..];
+    let scales = &buf[n * k / 4..].to_vec();
+    // The signed kernel reads `q`, which the loader makes by flipping the bytes; the
+    // Intel GPU's kernel reads the bytes relaid, as the loader leaves them there.
+    let mut buf = buf;
+    if vnni_lanes_layout() {
+        vnni_lanes_i8(&mut buf, n, k);
+    } else if signed_i8_linears() {
+        flip_lanes_i8(&mut buf, n, k);
+    }
     let deq: Vec<f32> = w
         .chunks(k)
         .zip(scales)
@@ -2513,6 +2528,43 @@ fn test_int8_lanes_linear_matches_the_f32_linear_on_dequantised_weights() {
         let want = OneOp::new(&[m, k]).run(Linear4Op::<f32>::new(k, n, 16), &[], &[&x], &[&deq]);
         let got = OneOp::new(&[m, k]).run(LinearLanesI8Op::<f32>::new(k, n), &[], &[&x], &[&buf]);
         assert_close(&format!("int8 lanes linear, {m} rows"), &got, &want, 1e-5);
+    }
+}
+
+/// The VNNI int8 linear computes what the f32 linear does on the weights and the
+/// activations its two quantisations produce, at every row count a tile can leave.
+/// Its integer sums are exact, so only the f32 scaling and summing differ.
+#[test]
+fn test_int8_vnni_linear_matches_the_f32_linear_on_dequantised_operands() {
+    let (k, n) = (96usize, 64usize);
+    let w = values(n * k, 631);
+    let mut buf = quantize_lanes_i8(&w, n, k).expect("int8 quantise");
+    let scales = buf[n * k / 4..].to_vec();
+    let deq: Vec<f32> = w
+        .chunks(k)
+        .zip(&scales)
+        .flat_map(|(row, &s)| row.iter().map(move |v| (v / s).round() * s))
+        .collect();
+    vnni_lanes_i8(&mut buf, n, k);
+    for m in [1usize, 2, 4, 5] {
+        let mut x = values(m * k, 632 + m as u64);
+        x[17] = 0.0; // a zero among nonzeros
+        let xq = OneOp::new(&[m, k]).run(QuantRowsQ8Op::<f32>::new(k), &[], &[&x], &[]);
+        let stride = k + k / 16;
+        let xd: Vec<f32> = (0..m * k)
+            .map(|i| {
+                let (row, c) = (i / k, i % k);
+                xq[row * stride + c] * xq[row * stride + k + c / 16]
+            })
+            .collect();
+        let want = OneOp::new(&[m, k]).run(Linear4Op::<f32>::new(k, n, 16), &[], &[&xd], &[&deq]);
+        let got = OneOp::new(&[m, stride]).run(
+            LinearLanesI8VnniOp::<f32>::new(k, n),
+            &[],
+            &[&xq],
+            &[&buf],
+        );
+        assert_close(&format!("int8 vnni linear, {m} rows"), &got, &want, 1e-5);
     }
 }
 
@@ -2579,6 +2631,11 @@ fn test_one_model_runs_at_any_row_count_up_to_its_own() {
     let (max_t, e, n, k, top_k) = (4usize, 3usize, 32usize, 64usize, 2usize);
     let (words, _, scales, _) = nvfp4_case(e, n, k, 701);
     let w_r = interleave_row_bytes(&words, e, n, k / 2, ROWS);
+    let w_r = if vnni_experts() {
+        vnni_interleave(&w_r, e, n, k)
+    } else {
+        w_r
+    };
     let s_r = scales;
     let lin: Vec<f32> = values(8 * k, 702)
         .iter()
@@ -2636,7 +2693,7 @@ fn test_one_model_runs_at_any_row_count_up_to_its_own() {
     .expect("compiling");
     for (name, node, idx) in model.param_info_named().collect::<Vec<_>>() {
         let data: &[f32] = match name.as_str() {
-            "op.weight_rows" => &w_r,
+            "op.weight_rows" | "op.weight_vnni" => &w_r,
             "op.byte_scale_rows" => &s_r,
             "lin.weight_bf16" => &lin_packed,
             other => panic!("unexpected parameter {other}"),

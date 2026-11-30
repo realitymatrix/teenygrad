@@ -226,6 +226,28 @@ macro_rules! rmsnorm_op {
                     1,
                 ]
             }
+
+            /// On an Intel GPU, teeny-xpu's SYCL kernel `for this norm`: the same parameters and grid.
+            /// `INKLING2_XPU_SYCL=0` keeps Triton's.
+            /// The SYCL kernel writes every output element, so the buffer needs no zeroing.
+            #[cfg(all(feature = "xpu", not(feature = "x86")))]
+            fn writes_whole_output(&self) -> bool {
+                self.native_library().is_some()
+            }
+
+            #[cfg(all(feature = "xpu", not(feature = "x86")))]
+            fn native_library(&self) -> Option<std::path::PathBuf> {
+                if !crate::kernels::linear::xpu_sycl_linears() {
+                    return None;
+                }
+                match teeny_xpu::native::kernel($entry.trim_end_matches("_forward")) {
+                    Ok(dir) => Some(dir),
+                    Err(e) => {
+                        eprintln!("{}: SYCL kernel unavailable, using Triton's: {e:#}", $entry.trim_end_matches("_forward"));
+                        None
+                    }
+                }
+            }
         }
     };
 }

@@ -31,7 +31,7 @@
 //! prompt would need a second set of graphs compiled for its length, and so a second
 //! copy of every weight; at a few seconds a token that is the wrong trade here.
 
-#![cfg(any(feature = "cuda", feature = "qemu", feature = "riscv"))]
+#![cfg(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))]
 
 use std::collections::HashMap;
 
@@ -43,15 +43,18 @@ use teeny_test::model::{Feed, RuntimeModel, runtime};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
-use super::model::{LayerInputs, build_embed, build_head, build_layer, build_message_block};
-use super::runner::{State, argmax, checkpoint_name, plan};
+use super::kernels::kv_quant::{KvQuantOp, kv_quant_words};
+use super::naming::RecordNamed;
+use teeny_core::graph::CustomData;
+use super::model::{LayerInputs, build_embed, build_head_parts, build_layer, build_message_block};
+use super::runner::{State, argmax, cache_slots, checkpoint_name, plan, slot_layer};
 use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
 
 /// A compiled graph with its outputs, ready to run.
-struct Compiled<'d> {
-    model: RuntimeModel<'d>,
-    outs: Vec<usize>,
+pub(super) struct Compiled<'d> {
+    pub(super) model: RuntimeModel<'d>,
+    pub(super) outs: Vec<usize>,
 }
 
 /// What a worker needs to read one graph's parameters: plain data, so it can
@@ -258,7 +261,7 @@ fn prefault(values: &[(String, std::borrow::Cow<'_, [f32]>)]) {
 }
 
 impl<'d> Compiled<'d> {
-    fn run(
+    pub(super) fn run(
         &mut self,
         device: &runtime::Device<'d>,
         feeds: &[&[f32]],
@@ -267,8 +270,17 @@ impl<'d> Compiled<'d> {
     }
 
     /// Makes later runs process `rows` tokens; see [`RuntimeModel::set_rows`].
-    fn set_rows(&mut self, rows: usize) -> anyhow::Result<()> {
+    pub(super) fn set_rows(&mut self, rows: usize) -> anyhow::Result<()> {
         self.model.set_rows(rows)
+    }
+
+    /// Runs with `feeds`, leaving the outputs on the device: their pointers and lengths.
+    fn run_device(
+        &mut self,
+        device: &runtime::Device<'d>,
+        feeds: &[Feed<'_>],
+    ) -> anyhow::Result<Vec<(*const f32, usize)>> {
+        self.model.run_feeds_device(device, feeds, &self.outs)
     }
 
     /// [`Self::run`] with each input either copied or read in place.
@@ -282,9 +294,9 @@ impl<'d> Compiled<'d> {
 }
 
 /// Builds a graph whose inputs are created in feed order.
-struct Builder {
-    graph: std::rc::Rc<std::cell::RefCell<Graph>>,
-    first: SymTensor,
+pub(super) struct Builder {
+    pub(super) graph: std::rc::Rc<std::cell::RefCell<Graph>>,
+    pub(super) first: SymTensor,
 }
 
 impl Builder {
@@ -296,7 +308,7 @@ impl Builder {
 
     /// A graph whose first input is `shape`, `None` for a dimension that follows the
     /// row count: the token count, for a graph that runs on several tokens at once.
-    fn new_dyn(shape: &[Option<usize>]) -> Self {
+    pub(super) fn new_dyn(shape: &[Option<usize>]) -> Self {
         let (first, graph) = SymTensor::input(DtypeRepr::F32, shape.to_vec());
         Self { graph, first }
     }
@@ -306,7 +318,7 @@ impl Builder {
         self.input_dyn(&shape)
     }
 
-    fn input_dyn(&self, shape: &[Option<usize>]) -> SymTensor {
+    pub(super) fn input_dyn(&self, shape: &[Option<usize>]) -> SymTensor {
         let shape: Vec<Option<usize>> = shape.to_vec();
         let node_id =
             self.graph
@@ -355,7 +367,7 @@ pub fn block_counts(cfg: &Inkling2TextConfig) -> anyhow::Result<Vec<usize>> {
 /// The most tokens one [`Engine::step_many`] processes: what every per-token graph
 /// is compiled for. A compiled graph runs at any count up to this with one copy of
 /// its weights, so this sizes only the activation buffers.
-pub const MAX_TOKENS: usize = 16;
+pub const MAX_TOKENS: usize = 64;
 
 /// A loaded model, ready to generate.
 pub struct Engine<'d> {
@@ -373,7 +385,281 @@ pub struct Engine<'d> {
     keep_undo: bool,
     /// How to undo the last step, when [`Self::keep_undo`] is on.
     undo: Option<StepUndo>,
+    /// The state in device memory, which plain steps run on.
+    resident: Resident<'d>,
+    /// Whether `resident` holds steps `state` has not seen.
+    host_stale: bool,
+    /// The last resident step's tap states for the draft model, `[T, 4, hidden]`,
+    /// when [`mtp_enabled`]: what [`super::mtp::Drafter::append`] takes.
+    pub last_taps: Vec<f32>,
 }
+
+/// `INKLING2_DUMP_TAPS=<file>`: append, for every token stepped, its id and the four
+/// hidden states the speculative draft model (`mtp.safetensors`) reads from the
+/// target: the inputs of layer executions 5, 23 and 41 and the head's normed hidden
+/// state. Records are `u32` token, then `4 * hidden` `f32`, little-endian. For
+/// measuring the draft model offline; it slows every step.
+fn dump_taps() -> Option<std::path::PathBuf> {
+    std::env::var_os("INKLING2_DUMP_TAPS").filter(|v| !v.is_empty()).map(Into::into)
+}
+
+/// Whether the speculative draft model is on (`INKLING2_MTP` names its file): then
+/// every step keeps the target's tap states in [`Engine::last_taps`].
+pub fn mtp_enabled() -> bool {
+    std::env::var_os("INKLING2_MTP").is_some_and(|v| !v.is_empty())
+}
+
+/// The layer executions whose inputs [`dump_taps`] records.
+const TAP_VISITS: [usize; 3] = [5, 23, 41];
+
+/// Keys a cache slot of `layer` holds for a sequence of `capacity`: a sliding-window
+/// layer sees only its window, so it keeps a ring of the window plus a step, which
+/// a step's appends cannot wrap onto keys a later query still sees, even when the
+/// step is cut back to its first token ([`Engine::truncate`]).
+pub fn cache_rows(cfg: &Inkling2TextConfig, layer: usize, capacity: usize) -> usize {
+    // INKLING2_NO_RING=1 keeps whole caches, to check the rings against.
+    let no_ring = std::env::var_os("INKLING2_NO_RING").is_some_and(|v| v == "1");
+    if cfg.is_sliding(layer) && !no_ring {
+        capacity.min(cfg.sliding_window_size + MAX_TOKENS)
+    } else {
+        capacity
+    }
+}
+
+/// Whether the full-attention layers' caches hold int8 rows ([`kv_quant`]): a
+/// quarter of the memory, so a context of a million tokens fits in 17 GB, for a
+/// small change in the numbers. `INKLING2_KV8=1` or `0` decides; otherwise it is on
+/// for contexts above 128K tokens, and off below, where the f32 cache fits.
+///
+/// [`kv_quant`]: super::kernels::kv_quant
+pub fn kv8(capacity: usize) -> bool {
+    match std::env::var("INKLING2_KV8").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => capacity > 131_072,
+    }
+}
+
+/// Words a cache slot of `layer` keeps a token in: an int8 row for a full-attention
+/// layer when [`kv8`], else the f32 row.
+pub fn cache_row_words(cfg: &Inkling2TextConfig, layer: usize, capacity: usize) -> usize {
+    let (kvh, hd) = (cfg.num_key_value_heads, cfg.head_dim);
+    if kv8(capacity) && !cfg.is_sliding(layer) {
+        kv_quant_words(kvh, hd)
+    } else {
+        kvh * hd
+    }
+}
+
+/// Each cache slot's size in words.
+fn cache_words(cfg: &Inkling2TextConfig, capacity: usize) -> Vec<usize> {
+    (0..cache_slots(cfg))
+        .map(|slot| {
+            let layer = slot_layer(cfg, slot);
+            cache_rows(cfg, layer, capacity) * cache_row_words(cfg, layer, capacity)
+        })
+        .collect()
+}
+
+/// The most block states a token carries in [`Resident`]: far above Inkling-2-Mini's.
+const MAX_BLOCKS: usize = 64;
+
+/// Rows a convolution window can slide before it is moved back to the start.
+const CONV_SLACK: usize = 4 * MAX_TOKENS;
+
+/// The sequence state kept in device memory, so a step's 48 layer executions hand it
+/// on without the host reading or writing it: each layer reads the previous one's
+/// output where it lies, and the KV appends, the convolution rolls and the block
+/// stack are queued copies. Only the logits come back.
+///
+/// [`State`] stays the host's copy, for the paths that need the values themselves
+/// (tracing, undo); [`Engine::pull`] and [`Engine::push`] move it across.
+struct Resident<'d> {
+    k: Vec<runtime::Buffer<'d, f32>>,
+    v: Vec<runtime::Buffer<'d, f32>>,
+    /// Each convolution window slides forward through a buffer of
+    /// [`CONV_SLACK`] more rows than it holds: the window is the `keep` words at
+    /// `pos`, and an update appends after it and moves `pos` on, one copy.
+    conv: Vec<[runtime::Buffer<'d, f32>; 4]>,
+    pos: Vec<[usize; 4]>,
+    /// Where each window started before the latest step appended to it, and that
+    /// step's start: what [`Engine::truncate`] needs, since moving `pos` back is the
+    /// whole undo.
+    undo_pos: Vec<[usize; 4]>,
+    undo_start: Option<usize>,
+    /// Each window's length and row width, in words.
+    keep: [usize; 4],
+    width: [usize; 4],
+    /// This step's block states, block `s` at `s * t * hidden`: for one token, already
+    /// the `[n, hidden]` layout the graphs read.
+    blocks: runtime::Buffer<'d, f32>,
+    n_blocks: usize,
+    /// Interleaved block stacks, built when a step has more than one token.
+    stack: runtime::Buffer<'d, f32>,
+    stack2: runtime::Buffer<'d, f32>,
+    saved_x: runtime::Buffer<'d, f32>,
+    /// A copy of every convolution window at a marked point of the sequence (see
+    /// [`Engine::mark`]), with the tokens up to it.
+    mark: Vec<[runtime::Buffer<'d, f32>; 4]>,
+    mark_tokens: Option<Vec<u32>>,
+    /// A copy of each ring slot's keys and values at the mark: a ring overwrites
+    /// keys the marked sequence still needs once the sequence moves on past it.
+    mark_kv: Vec<Option<[runtime::Buffer<'d, f32>; 2]>>,
+    /// Whether each slot is a ring (fewer rows than the capacity).
+    ring: Vec<bool>,
+    /// Zeros enough for any feed, and ones for `msg_scale`.
+    zeros: runtime::Buffer<'d, f32>,
+    ones: runtime::Buffer<'d, f32>,
+}
+
+/// `words` as little-endian bytes.
+pub(crate) fn write_words(w: &mut impl std::io::Write, words: &[f32]) -> anyhow::Result<()> {
+    let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+    w.write_all(&bytes)?;
+    Ok(())
+}
+
+/// `n` words [`write_words`] wrote.
+pub(crate) fn read_words(r: &mut impl std::io::Read, n: usize) -> anyhow::Result<Vec<f32>> {
+    let mut bytes = vec![0u8; n * 4];
+    r.read_exact(&mut bytes)?;
+    Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+fn dptr(b: &runtime::Buffer<'_, f32>) -> *mut f32 {
+    b.as_device_ptr()
+}
+
+fn copy(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Result<()> {
+    runtime::copy_words(dst, src, words)
+}
+
+impl<'d> Resident<'d> {
+    fn new(device: &runtime::Device<'d>, cfg: &Inkling2TextConfig, capacity: usize) -> anyhow::Result<Self> {
+        use teeny_core::device::Device as _;
+        let host = State::with_words(cfg, &cache_words(cfg, capacity));
+        let hid = cfg.hidden_size;
+        let alloc = |words: usize| -> anyhow::Result<runtime::Buffer<'d, f32>> {
+            let mut b = device.buffer::<f32>(words.max(1))?;
+            runtime::zero_fill(&mut b, &vec![0.0; words.max(1)])?;
+            Ok(b)
+        };
+        let big = MAX_BLOCKS * MAX_TOKENS * hid;
+        let mut ones = alloc(MAX_TOKENS * hid)?;
+        {
+            use teeny_core::device::buffer::Buffer as _;
+            ones.to_device(&vec![1.0f32; MAX_TOKENS * hid])?;
+        }
+        let kv = cfg.num_key_value_heads * cfg.head_dim;
+        let width = [kv, kv, hid, hid];
+        let keep = [0, 1, 2, 3].map(|w| host.conv.first().map_or(0, |c| c[w].len()));
+        let mut conv = Vec::new();
+        let mut mark = Vec::new();
+        for _ in &host.conv {
+            let m: Vec<_> = (0..4).map(|w| alloc(keep[w])).collect::<anyhow::Result<_>>()?;
+            mark.push(m.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
+            let mut w = Vec::new();
+            for which in 0..4 {
+                w.push(alloc(keep[which] + CONV_SLACK * width[which])?);
+            }
+            conv.push(w.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
+        }
+        Ok(Self {
+            k: host.k.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
+            v: host.v.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
+            pos: vec![[0; 4]; host.conv.len()],
+            undo_pos: vec![[0; 4]; host.conv.len()],
+            undo_start: None,
+            conv,
+            keep,
+            width,
+            blocks: alloc(big)?,
+            n_blocks: 0,
+            stack: alloc(big)?,
+            stack2: alloc(big)?,
+            saved_x: alloc(MAX_TOKENS * hid)?,
+            mark,
+            mark_tokens: None,
+            mark_kv: host
+                .k
+                .iter()
+                .enumerate()
+                .map(|(slot, c)| -> anyhow::Result<_> {
+                    Ok(if cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity {
+                        Some([alloc(c.len())?, alloc(c.len())?])
+                    } else {
+                        None
+                    })
+                })
+                .collect::<anyhow::Result<_>>()?,
+            ring: (0..host.k.len())
+                .map(|slot| cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity)
+                .collect(),
+            zeros: alloc(big)?,
+            ones,
+        })
+    }
+
+    fn window(&self, slot: usize, which: usize) -> &runtime::Buffer<'d, f32> {
+        &self.conv[slot][which]
+    }
+
+    /// Where window `which` of `slot` starts.
+    fn window_ptr(&self, slot: usize, which: usize) -> *mut f32 {
+        // Safety: `pos` stays within the buffer (see `roll_conv`).
+        unsafe { dptr(&self.conv[slot][which]).add(self.pos[slot][which]) }
+    }
+
+    /// [`State::roll_conv`] on the device: the window becomes its last `keep` words of
+    /// (window ++ `x`). The rows are always appended after the window, never copied
+    /// over it, so the window before them stays where it was and undoing part of the
+    /// step only moves `pos` (see `undo_pos`).
+    fn roll_conv(&mut self, slot: usize, which: usize, x: *const f32, len: usize) -> anyhow::Result<()> {
+        let keep = self.keep[which];
+        let room = keep + CONV_SLACK * self.width[which];
+        let base = dptr(&self.conv[slot][which]);
+        let mut pos = self.pos[slot][which];
+        anyhow::ensure!(len <= MAX_TOKENS * self.width[which], "convolution rows: {len} words");
+        if pos + keep + len > room {
+            // Back to the start; `pos` is far past `keep`, so the ranges do not overlap.
+            anyhow::ensure!(pos >= keep, "convolution window slack too small");
+            copy(base, unsafe { base.add(pos) }, keep)?;
+            pos = 0;
+        }
+        self.undo_pos[slot][which] = pos;
+        // Safety: inside the buffer, checked above.
+        copy(unsafe { base.add(pos + keep) }, x, len)?;
+        self.pos[slot][which] = pos + len;
+        Ok(())
+    }
+
+    /// Block `s`'s rows, `[t, hidden]`.
+    fn block(&self, s: usize, t: usize, hid: usize) -> *mut f32 {
+        // Safety: `s < MAX_BLOCKS` and `t <= MAX_TOKENS` keep it inside.
+        unsafe { dptr(&self.blocks).add(s * t * hid) }
+    }
+
+    /// Blocks `from..to` interleaved as `[t, to - from, hidden]`, the layout the
+    /// graphs read: in place for one token, else copied into `into`.
+    fn interleaved(&self, into: &runtime::Buffer<'d, f32>, from: usize, to: usize, t: usize, hid: usize) -> anyhow::Result<Feed<'static>> {
+        let n = to - from;
+        if n == 0 {
+            return Ok(Feed::Device(dptr(&self.zeros), 0));
+        }
+        if t == 1 {
+            return Ok(Feed::Device(self.block(from, 1, hid), n * hid));
+        }
+        let base = dptr(into);
+        for s in 0..n {
+            for r in 0..t {
+                // Safety: within `into`'s `MAX_BLOCKS * MAX_TOKENS * hidden` words.
+                copy(unsafe { base.add((r * n + s) * hid) }, unsafe { self.block(from + s, t, hid).add(r * hid) }, hid)?;
+            }
+        }
+        Ok(Feed::Device(base, t * n * hid))
+    }
+}
+
 
 /// What a step changed that cannot be undone by shortening the sequence: the
 /// convolution windows. The KV caches need no record, since attention reads only up
@@ -413,6 +699,119 @@ impl<'d> Engine<'d> {
         self.past.set(0);
         self.tokens.clear();
         self.undo = None;
+        self.resident.mark_tokens = None;
+        self.host_stale = false;
+        let _ = self.push();
+    }
+
+    /// Remembers the sequence as it is now, so [`Self::rewind_to_mark`] can come back to
+    /// it after later steps: a copy of each convolution window, a few rows each. The
+    /// key and value caches need none, since a shorter sequence reads only its rows.
+    pub fn mark(&mut self) -> anyhow::Result<()> {
+        let r = &mut self.resident;
+        for slot in 0..r.conv.len() {
+            for which in 0..4 {
+                copy(dptr(&r.mark[slot][which]), r.window_ptr(slot, which), r.keep[which])?;
+            }
+        }
+        for slot in 0..r.k.len() {
+            if let Some([mk, mv]) = &r.mark_kv[slot] {
+                let words = self.state.k[slot].len();
+                copy(dptr(mk), dptr(&r.k[slot]), words)?;
+                copy(dptr(mv), dptr(&r.v[slot]), words)?;
+            }
+        }
+        r.mark_tokens = Some(self.tokens.clone());
+        Ok(())
+    }
+
+    /// The tokens at the mark, if one was set.
+    pub fn marked(&self) -> Option<&[u32]> {
+        self.resident.mark_tokens.as_deref()
+    }
+
+    /// Takes the sequence back to the mark: its tokens, caches and windows as they were
+    /// when [`Self::mark`] was called.
+    pub fn rewind_to_mark(&mut self) -> anyhow::Result<()> {
+        let r = &mut self.resident;
+        let tokens = r.mark_tokens.clone().ok_or_else(|| anyhow::anyhow!("no mark set"))?;
+        for slot in 0..r.conv.len() {
+            for which in 0..4 {
+                r.pos[slot][which] = 0;
+                copy(dptr(&r.conv[slot][which]), dptr(&r.mark[slot][which]), r.keep[which])?;
+            }
+        }
+        for slot in 0..r.k.len() {
+            if let Some([mk, mv]) = &r.mark_kv[slot] {
+                let words = self.state.k[slot].len();
+                copy(dptr(&r.k[slot]), dptr(mk), words)?;
+                copy(dptr(&r.v[slot]), dptr(mv), words)?;
+            }
+        }
+        r.undo_start = None;
+        self.undo = None;
+        self.state.len = tokens.len();
+        self.past.set(tokens.len());
+        self.tokens = tokens;
+        self.host_stale = true;
+        Ok(())
+    }
+
+    /// Writes the marked sequence's state (see [`Self::mark`]) to `w`, so a later run
+    /// can take it up with [`Self::load_mark`] instead of reading its tokens again:
+    /// each convolution window at the mark, each ring slot's copy, and the other slots'
+    /// first rows. The tokens themselves are the caller's to keep. Fails without a mark.
+    pub fn save_mark(&self, capacity: usize, w: &mut impl std::io::Write) -> anyhow::Result<()> {
+        let r = &self.resident;
+        let n = r.mark_tokens.as_ref().ok_or_else(|| anyhow::anyhow!("no mark set"))?.len();
+        for slot in 0..r.conv.len() {
+            for which in 0..4 {
+                write_words(w, &runtime::read_words(dptr(&r.mark[slot][which]), r.keep[which])?)?;
+            }
+        }
+        for slot in 0..r.k.len() {
+            let all = self.state.k[slot].len();
+            let (k, v, words) = match &r.mark_kv[slot] {
+                Some([mk, mv]) => (mk, mv, all),
+                None => (&r.k[slot], &r.v[slot], (n * (all / capacity)).min(all)),
+            };
+            write_words(w, &runtime::read_words(dptr(k), words)?)?;
+            write_words(w, &runtime::read_words(dptr(v), words)?)?;
+        }
+        Ok(())
+    }
+
+    /// Takes up a sequence [`Self::save_mark`] wrote, for `tokens`, by an engine of the
+    /// same model and `capacity`: it becomes the mark, and the sequence is put there.
+    pub fn load_mark(&mut self, capacity: usize, tokens: Vec<u32>, rd: &mut impl std::io::Read) -> anyhow::Result<()> {
+        use teeny_core::device::buffer::Buffer as _;
+        anyhow::ensure!(tokens.len() < capacity, "{} tokens do not fit", tokens.len());
+        let n = tokens.len();
+        let r = &mut self.resident;
+        for slot in 0..r.conv.len() {
+            for which in 0..4 {
+                let keep = r.keep[which];
+                r.mark[slot][which].to_device(&read_words(rd, keep)?)?;
+            }
+        }
+        for slot in 0..r.k.len() {
+            let all = self.state.k[slot].len();
+            let ring = r.mark_kv[slot].is_some();
+            let words = if ring { all } else { (n * (all / capacity)).min(all) };
+            let (k, v) = (read_words(rd, words)?, read_words(rd, words)?);
+            match &mut r.mark_kv[slot] {
+                Some([mk, mv]) => {
+                    mk.to_device(&k)?;
+                    mv.to_device(&v)?;
+                }
+                None => {
+                    r.k[slot].to_device(&k)?;
+                    r.v[slot].to_device(&v)?;
+                }
+            }
+        }
+        r.mark_tokens = Some(tokens);
+        self.rewind_to_mark()
     }
 
     /// Takes the sequence back to `len` tokens, within the latest step: as if that
@@ -421,6 +820,25 @@ impl<'d> Engine<'d> {
     /// This is how rejected draft tokens are discarded. Fails if undo is not kept or
     /// `len` lies outside the latest step.
     pub fn truncate(&mut self, len: usize) -> anyhow::Result<()> {
+        if let Some(start) = self.resident.undo_start {
+            anyhow::ensure!(
+                (start..=self.state.len).contains(&len),
+                "can only truncate to {start}..={}, not {len}",
+                self.state.len
+            );
+            let kept = len - start;
+            let r = &mut self.resident;
+            for (pos, before) in r.pos.iter_mut().zip(&r.undo_pos) {
+                for which in 0..4 {
+                    pos[which] = before[which] + kept * r.width[which];
+                }
+            }
+            self.state.len = len;
+            self.past.set(len);
+            self.tokens.truncate(len);
+            self.host_stale = true;
+            return Ok(());
+        }
         let undo = self
             .undo
             .as_ref()
@@ -446,7 +864,7 @@ impl<'d> Engine<'d> {
         self.state.len = len;
         self.past.set(len);
         self.tokens.truncate(len);
-        Ok(())
+        self.push()
     }
 
     /// Compiles every graph and loads every weight. This is the slow part: the
@@ -549,8 +967,10 @@ impl<'d> Engine<'d> {
                 let v_hist = b.input(&[kw, kv]);
                 let attn_hist = b.input(&[kw, hid]);
                 let mlp_hist = b.input(&[kw, hid]);
-                let k_cache = b.input(&[capacity, kv]);
-                let v_cache = b.input(&[capacity, kv]);
+                let rows = cache_rows(&cfg, layer, capacity);
+                let row_words = cache_row_words(&cfg, layer, capacity);
+                let k_cache = b.input(&[rows, row_words]);
+                let v_cache = b.input(&[rows, row_words]);
                 let msgs: Option<Vec<SymTensor>> = core
                     .contains(&layer)
                     .then(|| (0..4).map(|_| b.input_dyn(&[t, Some(hid)])).collect());
@@ -571,16 +991,24 @@ impl<'d> Engine<'d> {
                     v_cache: &v_cache,
                     messages: msg_refs,
                     msg_scale: scale.as_ref(),
-                    // One graph serves the whole sequence, so the bias has to be as wide
-                    // as the cache can ever be rather than as wide as it is today.
-                    bias_width: Some(capacity),
+                    // One graph serves the whole sequence, so the bias has a fixed width:
+                    // the keys within the relative extent of a step's queries.
+                    bias_width: Some(cfg.rel_extent - 1 + MAX_TOKENS),
                 };
                 let out = build_layer::<f32>(&cfg, layer, &inputs, past.clone());
+                // What the cache keeps of this step's keys and values: int8 rows for
+                // a long full-attention cache.
+                let (k_keep, v_keep) = if row_words != kv {
+                    let q = || CustomData::new(KvQuantOp::<f32>::new(cfg.num_key_value_heads, cfg.head_dim));
+                    (out.k.record_named(q(), &[], None), out.v.record_named(q(), &[], None))
+                } else {
+                    (out.k.clone(), out.v.clone())
+                };
                 let g: &Graph = &b.graph.borrow();
                 let outs = [
                     &out.out,
-                    &out.k,
-                    &out.v,
+                    &k_keep,
+                    &v_keep,
                     &out.conv_in[0],
                     &out.conv_in[1],
                     &out.conv_in[2],
@@ -611,10 +1039,15 @@ impl<'d> Engine<'d> {
             let head = {
                 let b = Builder::new_dyn(&[t, Some(head_states.max(1)), Some(hid)]);
                 let partial = b.input_dyn(&[t, Some(hid)]);
-                let out =
-                    build_head::<f32>(&cfg, &partial, &b.first, head_states, mup_width_multiplier);
+                let (normed, out) =
+                    build_head_parts::<f32>(&cfg, &partial, &b.first, head_states, mup_width_multiplier);
                 let g: &Graph = &b.graph.borrow();
-                stage(g, &[&out], 0)?
+                // INKLING2_DUMP_TAPS keeps the normed hidden state as a second output.
+                if dump_taps().is_some() || mtp_enabled() {
+                    stage(g, &[&out, &normed], 0)?
+                } else {
+                    stage(g, &[&out], 0)?
+                }
             };
 
             drop(stage);
@@ -683,7 +1116,8 @@ impl<'d> Engine<'d> {
             }
             std::fs::write(path, text)?;
         }
-        let state = State::new(&cfg, capacity);
+        let state = State::with_words(&cfg, &cache_words(&cfg, capacity));
+        let resident = Resident::new(device, &cfg, capacity)?;
         Ok(Self {
             cfg,
             layers,
@@ -695,6 +1129,9 @@ impl<'d> Engine<'d> {
             tokens: Vec::new(),
             keep_undo: false,
             undo: None,
+            resident,
+            host_stale: false,
+            last_taps: Vec::new(),
         })
     }
 
@@ -730,6 +1167,286 @@ impl<'d> Engine<'d> {
     }
 
     fn step_rows(
+        &mut self,
+        device: &runtime::Device<'d>,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        let t = tokens.len();
+        anyhow::ensure!(
+            (1..=MAX_TOKENS).contains(&t),
+            "a step takes 1 to {MAX_TOKENS} tokens, not {t}"
+        );
+        // The host path is kept for what needs the values themselves: tracing them
+        // and undoing a step. INKLING2_HOST_STATE=1 forces it, for comparison.
+        let host = std::env::var_os("INKLING2_TRACE").is_some()
+            || std::env::var_os("INKLING2_HOST_STATE").is_some_and(|v| v == "1");
+        if !host {
+            for graph in self
+                .layers
+                .iter_mut()
+                .chain([&mut self.embed, &mut self.messages])
+            {
+                graph.set_rows(t)?;
+            }
+            self.undo = None;
+            self.resident.undo_start = self.keep_undo.then_some(self.state.len);
+            return self.step_rows_resident(device, tokens, all_rows);
+        }
+        self.pull()?;
+        self.resident.undo_start = None;
+        let rows = self.step_rows_host(device, tokens, all_rows)?;
+        self.push()?;
+        Ok(rows)
+    }
+
+    /// Copies the device state into [`State`], if a resident step changed it since.
+    fn pull(&mut self) -> anyhow::Result<()> {
+        if !self.host_stale {
+            return Ok(());
+        }
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let dev = &self.resident;
+        for slot in 0..self.state.k.len() {
+            let rows = (self.state.len * kv).min(self.state.k[slot].len());
+            self.state.k[slot][..rows].copy_from_slice(&runtime::read_words(dptr(&dev.k[slot]), rows)?);
+            self.state.v[slot][..rows].copy_from_slice(&runtime::read_words(dptr(&dev.v[slot]), rows)?);
+            for which in 0..4 {
+                let w = &mut self.state.conv[slot][which];
+                let len = w.len();
+                w.copy_from_slice(&runtime::read_words(dev.window_ptr(slot, which), len)?);
+            }
+        }
+        self.host_stale = false;
+        Ok(())
+    }
+
+    /// Copies [`State`] into the device state, after the host changed it.
+    fn push(&mut self) -> anyhow::Result<()> {
+        use teeny_core::device::buffer::Buffer as _;
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        for slot in 0..self.state.k.len() {
+            let rows = (self.state.len * kv).min(self.state.k[slot].len());
+            self.resident.k[slot].to_device(&self.state.k[slot][..rows])?;
+            self.resident.v[slot].to_device(&self.state.v[slot][..rows])?;
+            for which in 0..4 {
+                self.resident.pos[slot][which] = 0;
+                self.resident.conv[slot][which].to_device(&self.state.conv[slot][which])?;
+            }
+        }
+        self.host_stale = false;
+        Ok(())
+    }
+
+    /// [`Self::step_rows`] with the state in device memory: the same actions, every
+    /// tensor between them left where the kernels wrote it.
+    fn step_rows_resident(
+        &mut self,
+        device: &runtime::Device<'d>,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        let t = tokens.len();
+        let started = std::time::Instant::now();
+        let hid = self.cfg.hidden_size;
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let keep_kv = (self.cfg.sconv_kernel_size - 1) * kv;
+        let keep_hid = (self.cfg.sconv_kernel_size - 1) * hid;
+        let th = t * hid;
+        self.past.set(self.state.len);
+        self.resident.n_blocks = 0;
+        self.host_stale = true;
+
+        let ids: Vec<f32> = tokens.iter().map(|&id| id as f32).collect();
+        let (x0, n0) = self.embed.run_device(device, &[Feed::Copy(&ids)])?.remove(0);
+        anyhow::ensure!(n0 == th, "embed gave {n0} values, not {th}");
+        let mut x = x0;
+        // The input of the layer last run, which a boundary pushes.
+        let mut layer_input = x;
+        let core_start = self.cfg.loop_config.core_start;
+        let core_end = self.cfg.loop_config.core_end;
+        let mut messages: Vec<(*const f32, usize)> = Vec::new();
+        let mut saved_n: Option<usize> = None;
+        let dump = dump_taps();
+        let capture = dump.is_some() || mtp_enabled();
+        let mut visit = 0usize;
+        let mut taps: Vec<Vec<f32>> = Vec::new();
+
+        for action in actions(&self.cfg) {
+            match action {
+                Action::SaveCore => {
+                    copy(dptr(&self.resident.saved_x), x, th)?;
+                    saved_n = Some(self.resident.n_blocks);
+                }
+                Action::RestoreCore => {
+                    x = dptr(&self.resident.saved_x);
+                    self.resident.n_blocks = saved_n.expect("the core was saved before a later pass");
+                }
+                Action::Messages(_) => {
+                    let want = message_states(&self.cfg).max(1);
+                    let n = self.resident.n_blocks;
+                    let states = if n >= want {
+                        self.resident.interleaved(&self.resident.stack, n - want, n, t, hid)?
+                    } else {
+                        Feed::Device(dptr(&self.resident.zeros), t * want * hid)
+                    };
+                    messages = self.messages.run_device(device, &[states, Feed::Device(x, th)])?;
+                }
+                Action::PushBlock(_) => {
+                    let n = self.resident.n_blocks;
+                    anyhow::ensure!(n < MAX_BLOCKS, "more than {MAX_BLOCKS} block states");
+                    copy(self.resident.block(n, t, hid), layer_input, th)?;
+                    self.resident.n_blocks = n + 1;
+                }
+                Action::Run(step) => {
+                    if capture && TAP_VISITS.contains(&visit) {
+                        taps.push(runtime::read_words(x, th)?);
+                    }
+                    visit += 1;
+                    let r = &self.resident;
+                    layer_input = x;
+                    let slot = step.cache;
+                    let n = r.n_blocks;
+                    let block_in = r.interleaved(&r.stack, 0, n, t, hid)?;
+                    let mlp_in = if step.is_boundary {
+                        anyhow::ensure!(n < MAX_BLOCKS, "more than {MAX_BLOCKS} block states");
+                        if t == 1 {
+                            // The block a boundary pushes after it runs is this input,
+                            // so writing it now is what the push writes then.
+                            copy(r.block(n, 1, hid), x, hid)?;
+                            Feed::Device(r.block(0, 1, hid), (n + 1) * hid)
+                        } else {
+                            let base = dptr(&r.stack2);
+                            for row in 0..t {
+                                for s in 0..n {
+                                    // Safety: inside `stack2`.
+                                    copy(unsafe { base.add((row * (n + 1) + s) * hid) }, unsafe { r.block(s, t, hid).add(row * hid) }, hid)?;
+                                }
+                                copy(unsafe { base.add((row * (n + 1) + n) * hid) }, unsafe { x.add(row * hid) }, hid)?;
+                            }
+                            Feed::Device(base, t * (n + 1) * hid)
+                        }
+                    } else {
+                        block_in
+                    };
+                    let cap = self.state.k[slot].len();
+                    let mut feeds: Vec<Feed<'_>> = vec![
+                        Feed::Device(x, th),
+                        block_in,
+                        mlp_in,
+                        Feed::Device(r.window_ptr(slot, 0), keep_kv),
+                        Feed::Device(r.window_ptr(slot, 1), keep_kv),
+                        Feed::Device(r.window_ptr(slot, 2), keep_hid),
+                        Feed::Device(r.window_ptr(slot, 3), keep_hid),
+                        Feed::Device(dptr(&r.k[slot]), cap),
+                        Feed::Device(dptr(&r.v[slot]), cap),
+                    ];
+                    if core_start <= step.layer && step.layer < core_end {
+                        let idx = step.layer - core_start;
+                        let on_pass = step.pass.is_some_and(|p| p > 0);
+                        for m in 0..4 {
+                            feeds.push(match (on_pass, messages.get(idx * 4 + m)) {
+                                (true, Some(&(p, len))) => Feed::Device(p, len),
+                                _ => Feed::Device(dptr(&r.zeros), th),
+                            });
+                        }
+                        feeds.push(Feed::Device(dptr(if on_pass { &r.ones } else { &r.zeros }), th));
+                    }
+                    let out = self.layers[step.layer].run_device(device, &feeds)?;
+                    // Outputs: x, then the new keys and values, then the four windows' rows.
+                    // Row `len % rows`: a ring slot wraps, in two copies when the step
+                    // straddles its end.
+                    // Words a token's row takes in this slot: f32 or int8.
+                    let words = out[1].1;
+                    let at = self.state.len * (words / t);
+                    anyhow::ensure!(self.resident.ring[slot] || at + words <= cap, "slot {slot} is full");
+                    let at = at % cap;
+                    let first = words.min(cap - at);
+                    for (buf, src) in [(&self.resident.k[slot], out[1].0), (&self.resident.v[slot], out[2].0)] {
+                        // Safety: inside the caches, by the split above.
+                        copy(unsafe { dptr(buf).add(at) }, src, first)?;
+                        if first < words {
+                            copy(dptr(buf), unsafe { src.add(first) }, words - first)?;
+                        }
+                    }
+                    for which in 0..4 {
+                        let (p, len) = out[3 + which];
+                        self.resident.roll_conv(slot, which, p, len)?;
+                    }
+                    // The output is read where it lies: it stays put until this layer
+                    // runs again, on the next pass, after everything that reads it.
+                    x = out[0].0;
+                }
+            }
+        }
+
+        self.state.len += t;
+        self.past.set(self.state.len);
+        self.tokens.extend_from_slice(tokens);
+        let r = &self.resident;
+        let n = r.n_blocks;
+        if capture {
+            anyhow::ensure!(taps.len() == TAP_VISITS.len(), "taps: {} of the tap visits ran", taps.len());
+            self.head.set_rows(t)?;
+            let blocks = r.interleaved(&r.stack, 0, n, t, hid)?;
+            let mut outs = self.head.model.run_feeds(device, &[blocks, Feed::Device(x, th)], &self.head.outs)?;
+            let normed = outs.remove(1);
+            let logits = outs.remove(0);
+            // Each row's four states together: [T, 4, hidden].
+            self.last_taps.clear();
+            for row in 0..t {
+                for tap in taps.iter().chain(std::iter::once(&normed)) {
+                    self.last_taps.extend_from_slice(&tap[row * hid..(row + 1) * hid]);
+                }
+            }
+            if let Some(path) = &dump {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                for (row, &tok) in tokens.iter().enumerate() {
+                    f.write_all(&tok.to_le_bytes())?;
+                    for v in &self.last_taps[row * 4 * hid..(row + 1) * 4 * hid] {
+                        f.write_all(&v.to_le_bytes())?;
+                    }
+                }
+            }
+            let vocab = logits.len() / t;
+            let rows: Vec<Vec<f32>> = logits.chunks(vocab).map(<[f32]>::to_vec).collect();
+            return Ok(if all_rows { rows } else { vec![rows[t - 1].clone()] });
+        }
+        if all_rows {
+            self.head.set_rows(t)?;
+            let blocks = r.interleaved(&r.stack, 0, n, t, hid)?;
+            let logits = self.head.model.run_feeds(device, &[blocks, Feed::Device(x, th)], &self.head.outs)?.remove(0);
+            let vocab = logits.len() / t;
+            return Ok(logits.chunks(vocab).map(<[f32]>::to_vec).collect());
+        }
+        let queued = started.elapsed();
+        self.head.set_rows(1)?;
+        // Only the last token's: each block's last row, gathered.
+        let base = dptr(&r.stack);
+        for s in 0..n {
+            // Safety: inside `stack` and the block store.
+            copy(unsafe { base.add(s * hid) }, unsafe { r.block(s, t, hid).add((t - 1) * hid) }, hid)?;
+        }
+        let feeds = [
+            Feed::Device(base, n * hid),
+            // Safety: the last row of `x`.
+            Feed::Device(unsafe { x.add((t - 1) * hid) }, hid),
+        ];
+        let logits = self.head.model.run_feeds(device, &feeds, &self.head.outs)?.remove(0);
+        // INKLING2_STEP_TIMING: how long the host took to queue the step, against the
+        // whole step (queueing plus waiting for the GPU to finish).
+        if std::env::var_os("INKLING2_STEP_TIMING").is_some() {
+            eprintln!(
+                "step: queued in {:.1} ms, done in {:.1} ms",
+                queued.as_secs_f64() * 1e3,
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(vec![logits])
+    }
+
+    fn step_rows_host(
         &mut self,
         device: &runtime::Device<'d>,
         tokens: &[u32],
@@ -942,6 +1659,56 @@ impl<'d> Engine<'d> {
         ])
     }
 
+    /// Greedy speculative decoding's step: runs `next` with `draft` after it in one
+    /// step and keeps `next` plus the longest prefix of `draft` that greedy decoding
+    /// would have produced, undoing the rest. Returns the accepted draft tokens and the
+    /// logits after the last token kept, as [`Self::step`] after each would have.
+    ///
+    /// The checks read each weight once for all of them, which is the saving; an
+    /// empty draft is a plain step.
+    pub fn step_speculative(
+        &mut self,
+        device: &runtime::Device<'d>,
+        next: u32,
+        draft: &[u32],
+    ) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+        let draft = &draft[..draft.len().min(MAX_TOKENS - 1)];
+        if draft.is_empty() {
+            return Ok((Vec::new(), self.step(device, next)?));
+        }
+        let was = self.keep_undo;
+        self.keep_undo(true);
+        let mut tokens = vec![next];
+        tokens.extend_from_slice(draft);
+        let result = self.step_many_logits(device, &tokens);
+        let mut rows = match result {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.keep_undo(was);
+                return Err(e);
+            }
+        };
+        let accepted = draft
+            .iter()
+            .zip(&rows)
+            .take_while(|(d, row)| self.pick(row) == **d)
+            .count();
+        let len = self.len() - (draft.len() - accepted);
+        self.truncate(len)?;
+        self.keep_undo(was);
+        Ok((draft[..accepted].to_vec(), rows.swap_remove(accepted)))
+    }
+
+    /// A draft for [`Self::step_speculative`] from the sequence itself (prompt lookup):
+    /// what followed the latest earlier occurrence of its last `n` tokens, longest `n`
+    /// first, with `next` taken as already appended. Up to `k` tokens; empty when the
+    /// tail has not been seen before.
+    pub fn lookup_draft(&self, next: u32, k: usize) -> Vec<u32> {
+        let mut ctx = self.tokens.clone();
+        ctx.push(next);
+        lookup_draft(&ctx, k)
+    }
+
     /// The most likely next token, masked to the real vocabulary.
     ///
     /// The unembedding is padded out to `vocab_size` and those rows are not trained, so
@@ -949,6 +1716,12 @@ impl<'d> Engine<'d> {
     pub fn pick(&self, logits: &[f32]) -> u32 {
         let n = self.cfg.unpadded_vocab_size;
         argmax(&logits[..n.min(logits.len())])
+    }
+
+    /// One token's embedding after `embed_norm`: the draft model's anchor input.
+    pub fn embed_row(&mut self, device: &runtime::Device<'d>, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.embed.set_rows(1)?;
+        Ok(self.embed.run(device, &[&[token as f32]])?.remove(0))
     }
 
     /// How many tokens are in the cache.
@@ -969,6 +1742,29 @@ impl<'d> Engine<'d> {
 
 /// `blocks`, each `[T, hidden]` (one row per token), as `[T, blocks, hidden]`: each
 /// token's states together, which is how the block attention reads a stack.
+/// [`Engine::lookup_draft`] over `ctx`: the continuation of the latest earlier
+/// occurrence of `ctx`'s last 3 or 2 tokens (one token alone matches too often to
+/// be worth a check), up to `k` of them.
+pub fn lookup_draft(ctx: &[u32], k: usize) -> Vec<u32> {
+    for n in (2..=3usize).rev() {
+        if ctx.len() <= n {
+            continue;
+        }
+        let tail = &ctx[ctx.len() - n..];
+        // Latest first; the match must end before the tail itself.
+        for start in (0..ctx.len() - n).rev() {
+            if &ctx[start..start + n] == tail {
+                let from = start + n;
+                let to = (from + k).min(ctx.len());
+                if from < to {
+                    return ctx[from..to].to_vec();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn interleave_blocks(blocks: &[Vec<f32>], tokens: usize, hidden: usize) -> Vec<f32> {
     let n = blocks.len();
     let mut out = vec![0.0f32; tokens * n * hidden];

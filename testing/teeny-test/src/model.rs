@@ -290,7 +290,7 @@ impl<'a> BufferPool<'a> {
     /// of its output would otherwise read the last tensor that lived here, which is a
     /// bug that would appear only once buffers start being shared. Only the words the
     /// node will use are zeroed, for the same reason the rest is never read.
-    fn acquire(&mut self, device: &Device<'a>, words: usize) -> Result<(Buffer<'a, f32>, usize)> {
+    fn acquire(&mut self, device: &Device<'a>, words: usize, zero: bool) -> Result<(Buffer<'a, f32>, usize)> {
         self.acquired += 1;
         let words = words.max(1);
         // The smallest free capacity that fits, but not one so much larger that holding
@@ -308,14 +308,16 @@ impl<'a> BufferPool<'a> {
             self.reused += 1;
             self.live_words += capacity;
             self.peak_words = self.peak_words.max(self.live_words);
-            buf.to_device(self.zeros(words))?;
+            if zero {
+                teeny_runtime::zero_fill(&mut buf, self.zeros(words))?;
+            }
             return Ok((buf, capacity));
         }
         self.allocated_words += words;
         self.live_words += words;
         self.peak_words = self.peak_words.max(self.live_words);
         let mut buf = device.buffer::<f32>(words)?;
-        buf.to_device(self.zeros(words))?;
+        teeny_runtime::zero_fill(&mut buf, self.zeros(words))?;
         Ok((buf, words))
     }
 
@@ -360,6 +362,9 @@ pub enum Feed<'f> {
     /// Read in place by the kernels, where they can read host memory, and copied
     /// otherwise. For large inputs the kernels only read, such as a KV cache.
     Borrow(&'f [f32]),
+    /// Device memory of this backend, `words` long, read in place: an output of another
+    /// run or an engine's own buffer. Nothing crosses to the host.
+    Device(*const f32, usize),
 }
 
 fn ptr(buf: &Buffer<'_, f32>) -> RawPtr {
@@ -408,10 +413,15 @@ struct Node<'a> {
 
 struct NodeOp<'a> {
     program: Rc<Program<'static, PackedKernel>>,
+    /// The op's alternate library, for launches it prefers it for.
+    alternate: Option<Rc<Program<'static, PackedKernel>>>,
     runtime_op: Arc<dyn RuntimeOp>,
     params: Vec<Buffer<'a, f32>>,
     param_shapes: Vec<Vec<usize>>,
     padded: Option<Padded<'a>>,
+    /// Whether the output buffer must be zeroed before the kernel runs
+    /// (`!RuntimeOp::writes_whole_output`).
+    zero_output: bool,
 }
 
 /// A lowered graph compiled for, and loaded onto, the [`teeny_runtime`] backend, with every
@@ -563,6 +573,10 @@ impl<'a> RuntimeModel<'a> {
             Self::profile_add("\0compile:lookup", t_lookup.elapsed());
             let t_program = Instant::now();
             let program = loaded_program(&path)?;
+            let alternate = match runtime_op.alternate_native_library() {
+                Some(lib) => Some(loaded_program(&lib.to_string_lossy())?),
+                None => None,
+            };
             Self::profile_add("\0compile:program", t_program.elapsed());
 
             let param_shapes = runtime_op.param_shapes(&parent_shapes, &output_shape);
@@ -603,7 +617,9 @@ impl<'a> RuntimeModel<'a> {
             shapes[idx] = output_shape.clone();
             nodes[idx] = Some(Node {
                 op: Some(NodeOp {
+                    zero_output: padded.is_some() || !runtime_op.writes_whole_output(),
                     program,
+                    alternate,
                     runtime_op,
                     params,
                     param_shapes,
@@ -1036,7 +1052,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
     /// returns the outputs of the nodes in `outputs`, in that order.
     ///
     /// A [`Feed::Borrow`] input is read by the kernels where it is, for this run only,
-    /// when the backend's kernels can read host memory ([`teeny_runtime::HOST_MEMORY`]);
+    /// when the backend's kernels can read host memory ([`teeny_runtime::KERNELS_READ_HOST_MEMORY`]);
     /// elsewhere it is copied like a [`Feed::Copy`].
     pub fn run_feeds(
         &mut self,
@@ -1044,6 +1060,54 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
         inputs: &[Feed<'_>],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
+        let run_started = Instant::now();
+        self.launch_all(device, inputs, outputs)?;
+        let read_started = Instant::now();
+        let out = outputs
+            .iter()
+            .map(|&idx| self.read_output_f32(idx))
+            .collect();
+        if self.profile {
+            Self::profile_add("(run) outputs", read_started.elapsed());
+            Self::profile_add("(run) total", run_started.elapsed());
+        }
+        if self.trace {
+            eprintln!(
+                "outputs read: {:.2?}; run total: {:.2?}",
+                read_started.elapsed(),
+                run_started.elapsed()
+            );
+        }
+        out
+    }
+
+    /// [`Self::run_feeds`] without reading the outputs back: each output's device
+    /// pointer and length in f32s, valid until this model runs again. The launches are
+    /// only queued, so a caller reading the memory must wait for them first
+    /// ([`teeny_runtime::read_words`] does).
+    pub fn run_feeds_device(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+    ) -> Result<Vec<(*const f32, usize)>> {
+        let run_started = Instant::now();
+        self.launch_all(device, inputs, outputs)?;
+        if self.profile {
+            Self::profile_add("(run) total", run_started.elapsed());
+        }
+        outputs
+            .iter()
+            .map(|&idx| {
+                let node = &self.nodes[idx];
+                let n: usize = node.output_shape.iter().product();
+                Ok((ptr(self.buffer(idx)?) as *const f32, n))
+            })
+            .collect()
+    }
+
+    /// Uploads `inputs` and queues every node's kernels, keeping `outputs`' buffers.
+    fn launch_all(&mut self, device: &Device<'a>, inputs: &[Feed<'_>], outputs: &[usize]) -> Result<()> {
         let run_started = Instant::now();
         let mut input_cursor = 0usize;
         self.borrowed.clear();
@@ -1053,7 +1117,15 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                     .get(input_cursor)
                     .ok_or_else(|| anyhow!("too few inputs: needed >{input_cursor}"))?;
                 match *feed {
-                    Feed::Borrow(data) if teeny_runtime::HOST_MEMORY => {
+                    Feed::Device(data, len) => {
+                        let words: usize = self.nodes[idx].output_shape.iter().product();
+                        ensure!(
+                            len == words,
+                            "input node {idx}: device feed of {len} values, expected {words}"
+                        );
+                        self.borrowed.insert(idx, data as RawPtr);
+                    }
+                    Feed::Borrow(data) if teeny_runtime::KERNELS_READ_HOST_MEMORY => {
                         let words: usize = self.nodes[idx].output_shape.iter().product();
                         ensure!(
                             data.len() == words,
@@ -1102,7 +1174,8 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
             let started = Instant::now();
             if self.nodes[idx].op.is_some() {
                 let words = self.nodes[idx].words;
-                let (buffer, capacity) = pool.acquire(device, words)?;
+                let zero = self.nodes[idx].op.as_ref().is_none_or(|op| op.zero_output);
+                let (buffer, capacity) = pool.acquire(device, words, zero)?;
                 self.nodes[idx].output = Some(buffer);
                 self.nodes[idx].capacity = capacity;
             }
@@ -1156,24 +1229,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                 (self.buffers.peak_words * 4) as f64 / (1 << 20) as f64,
             );
         }
-
-        let read_started = Instant::now();
-        let out = outputs
-            .iter()
-            .map(|&idx| self.read_output_f32(idx))
-            .collect();
-        if self.profile {
-            Self::profile_add("(run) outputs", read_started.elapsed());
-            Self::profile_add("(run) total", run_started.elapsed());
-        }
-        if self.trace {
-            eprintln!(
-                "outputs read: {:.2?}; run total: {:.2?}",
-                read_started.elapsed(),
-                run_started.elapsed()
-            );
-        }
-        out
+        Ok(())
     }
 
     /// Launches node `idx`'s kernel(s). Returns `None` for an `Input` node, and otherwise the
@@ -1215,6 +1271,10 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
             }
         };
 
+        let program = match &op.alternate {
+            Some(alt) if op.runtime_op.prefer_alternate(&node.output_shape) => alt,
+            _ => &op.program,
+        };
         let n_launches = op.runtime_op.n_launches();
         for launch_idx in 0..n_launches {
             let mut args = PackedArgs::default();
@@ -1256,8 +1316,8 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                 }
                 continue;
             }
-            let cfg = teeny_runtime::launch_config_grid(grid, &op.program);
-            device.launch(&op.program, &cfg, args).with_context(|| {
+            let cfg = teeny_runtime::launch_config_grid(grid, program);
+            device.launch(program, &cfg, args).with_context(|| {
                 format!(
                     "launch {launch_idx}/{n_launches} failed at node {idx} ({}, grid={grid:?}, \
                          shape={:?})",

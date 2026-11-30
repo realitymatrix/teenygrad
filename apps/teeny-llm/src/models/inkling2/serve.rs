@@ -35,10 +35,11 @@ use teeny_test::model::runtime;
 use super::Inkling2Config;
 use super::chat::Chat;
 use super::engine::{Engine, MAX_TOKENS};
+use super::mtp::Drafter;
 use super::weights::Checkpoint;
 use crate::chat::{
     Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream, ChatUsage,
-    ContentPart, Delta, Message, ReasoningEffort,
+    ContentPart, Delta, Message, ReasoningEffort, ToolCallDelta, ToolCallKind, ToolChoice, ToolKind,
 };
 use crate::models::{LoadOptions, LoadedModel, Model};
 use crate::timings::Recorder;
@@ -127,6 +128,15 @@ pub fn capabilities(context_length: u32) -> Capabilities {
         context_length,
         max_choices: 1,
         reasoning: true,
+        // The checkpoint's template declares function tools and the model answers with
+        // `<|content_invoke_tool_json|>` calls; it decides for itself when to call.
+        tools: crate::chat::ToolSupport {
+            functions: true,
+            custom: false,
+            parallel: true,
+            forced: false,
+            strict: false,
+        },
         ..Capabilities::default()
     }
 }
@@ -143,6 +153,7 @@ struct Job {
     /// When the request was accepted, so its timings include waiting for the worker.
     accepted: Instant,
     messages: Value,
+    tools: Value,
     effort: Option<&'static str>,
     max_tokens: Option<u32>,
     started: oneshot::Sender<Result<()>>,
@@ -161,12 +172,14 @@ impl ChatModel for Inkling2Chat {
     fn chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<ChatStream>> {
         Box::pin(async move {
             let messages = template_messages(&request)?;
+            let tools = template_tools(&request);
             let (started, on_start) = oneshot::channel();
             let (events, stream) = async_mpsc::unbounded();
             self.jobs
                 .send(Job {
                     accepted: Instant::now(),
                     messages,
+                    tools,
                     effort: request.reasoning_effort.map(effort_name),
                     max_tokens: request.max_completion_tokens,
                     started,
@@ -200,8 +213,11 @@ fn effort_name(effort: ReasoningEffort) -> &'static str {
     }
 }
 
-/// The chat template's `messages` for `request`, as OpenAI-style JSON.
+/// The chat template's `messages` for `request`, as OpenAI-style JSON, with the
+/// assistant's tool calls (arguments as parsed objects, as the template requires) and
+/// the tool results that answer them.
 fn template_messages(request: &ChatRequest) -> Result<Value> {
+    let mut call_names: std::collections::HashMap<&str, &str> = Default::default();
     let mut messages = Vec::with_capacity(request.messages.len());
     for (i, m) in request.messages.iter().enumerate() {
         let text = |parts: &[ContentPart]| -> Result<String> {
@@ -223,18 +239,59 @@ fn template_messages(request: &ChatRequest) -> Result<Value> {
             }
             Message::User { content, .. } => json!({"role": "user", "content": text(content)?}),
             Message::Assistant(a) => {
-                json!({"role": "assistant", "content": a.content.clone().unwrap_or_default()})
+                let mut msg = json!({"role": "assistant", "content": a.content.clone().unwrap_or_default()});
+                if !a.tool_calls.is_empty() {
+                    for c in &a.tool_calls {
+                        call_names.insert(c.id.as_str(), c.name.as_str());
+                    }
+                    msg["tool_calls"] = a
+                        .tool_calls
+                        .iter()
+                        .map(|c| {
+                            let args = serde_json::from_str::<Value>(&c.input)
+                                .ok()
+                                .filter(Value::is_object)
+                                .unwrap_or_else(|| json!({}));
+                            json!({"id": c.id, "type": "function",
+                                   "function": {"name": c.name, "arguments": args}})
+                        })
+                        .collect();
+                }
+                msg
             }
-            _ => {
-                return Err(Error::UnsupportedParameter {
-                    model: request.model.clone(),
-                    parameter: format!("messages[{i}].role"),
-                    detail: format!("{} messages are not supported", m.role()),
-                });
+            Message::Tool { tool_call_id, content } => {
+                let mut msg = json!({"role": "tool", "tool_call_id": tool_call_id, "content": content});
+                if let Some(name) = call_names.get(tool_call_id.as_str()) {
+                    msg["name"] = json!(name);
+                }
+                msg
             }
         });
     }
     Ok(Value::Array(messages))
+}
+
+/// The function tools the model is shown, in the template's OpenAI shape: none under
+/// `tool_choice: none`, only the allowed ones under `allowed_tools`.
+fn template_tools(request: &ChatRequest) -> Value {
+    let allowed: Option<&[String]> = match &request.tool_choice {
+        ToolChoice::None => return Value::Array(Vec::new()),
+        ToolChoice::Allowed { tools, .. } => Some(tools),
+        _ => None,
+    };
+    request
+        .tools
+        .iter()
+        .filter(|t| allowed.is_none_or(|a| a.contains(&t.name)))
+        .filter_map(|t| match &t.kind {
+            ToolKind::Function { parameters, .. } => {
+                let mut f = json!({"name": t.name, "description": t.description.clone().unwrap_or_default()});
+                f["parameters"] = parameters.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                Some(json!({"type": "function", "function": f}))
+            }
+            ToolKind::Custom { .. } => None,
+        })
+        .collect()
 }
 
 /// The parts of a loaded model that live on its worker thread.
@@ -242,6 +299,52 @@ struct Worker<'d> {
     chat: Chat,
     engine: Engine<'d>,
     capacity: usize,
+    /// The speculative draft model, when `INKLING2_MTP` names `mtp.safetensors`,
+    /// and how many tokens it drafts a step (`INKLING2_MTP_DRAFTS`, 3).
+    drafter: Option<(Drafter<'d>, usize)>,
+    /// The marked prompt last saved to [`prefix_file`], or loaded from it.
+    saved: Option<Vec<u32>>,
+    /// What a saved prefix must have been made with: the model, the context and the
+    /// draft model.
+    fingerprint: String,
+}
+
+/// Where the marked prompt is kept across restarts (`INKLING2_PREFIX_CACHE`, else
+/// `~/.cache/inkling2/prefix.bin`; empty turns it off). A client's system prompt and
+/// tools take minutes to read, and they are the same every run.
+fn prefix_file() -> Option<std::path::PathBuf> {
+    match std::env::var_os("INKLING2_PREFIX_CACHE") {
+        Some(v) if v.is_empty() => None,
+        Some(v) => Some(v.into()),
+        None => std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache/inkling2/prefix.bin")),
+    }
+}
+
+const PREFIX_MAGIC: &[u8; 8] = b"INKPFX01";
+
+/// Loads the draft model when `INKLING2_MTP` is set; see [`Drafter`].
+fn load_drafter<'d>(
+    device: &runtime::Device<'d>,
+    dir: &std::path::Path,
+) -> anyhow::Result<Option<(Drafter<'d>, usize)>> {
+    let Some(mtp) = std::env::var_os("INKLING2_MTP").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok());
+    let vocab = std::env::var_os("INKLING2_MTP_VOCAB").map(std::path::PathBuf::from);
+    let size = env("INKLING2_MTP_VOCAB_SIZE").map_or(32768, |v| v as usize);
+    let mut d = Drafter::load(device, dir, std::path::Path::new(&mtp), vocab.as_deref(), size)?;
+    if let Some(w) = env("INKLING2_MTP_WINDOW") {
+        d.window = w as usize;
+    }
+    if let Some(b) = env("INKLING2_MTP_BLOCK") {
+        d.block = b as usize;
+    }
+    if let Some(p) = env("INKLING2_MTP_MIN_P") {
+        d.min_p = p as f32;
+    }
+    let drafts = env("INKLING2_MTP_DRAFTS").map_or(3, |v| v as usize);
+    Ok(Some((d, drafts)))
 }
 
 impl<'d> Worker<'d> {
@@ -265,11 +368,114 @@ impl<'d> Worker<'d> {
         // The reference applies no muP scaling to the logits, so the multiplier is 1.
         let engine = Engine::load(device, cfg, 1.0, &mut ck, capacity)
             .map_err(|e| weights("loading the engine", e))?;
-        Ok(Self {
+        if std::env::var_os("INKLING2_MTP").is_some() {
+            options.report("loading the speculative draft model");
+        }
+        let drafter = load_drafter(device, dir).map_err(|e| weights("loading the draft model", e))?;
+        let fingerprint = format!(
+            "{} capacity {capacity} kv8 {} ring {} mtp {:?} vocab {:?} {:?}",
+            dir.display(),
+            super::engine::kv8(capacity),
+            std::env::var("INKLING2_NO_RING").unwrap_or_default(),
+            std::env::var("INKLING2_MTP").unwrap_or_default(),
+            std::env::var("INKLING2_MTP_VOCAB").unwrap_or_default(),
+            std::env::var("INKLING2_MTP_VOCAB_SIZE").unwrap_or_default(),
+        );
+        let mut worker = Self {
             chat,
             engine,
             capacity,
-        })
+            drafter,
+            saved: None,
+            fingerprint,
+        };
+        if let Some(path) = prefix_file().filter(|p| p.exists()) {
+            let t = std::time::Instant::now();
+            match worker.load_prefix(&path) {
+                Ok(n) => options.report(&format!("took up the saved prompt, {n} tokens, in {:.1} s", t.elapsed().as_secs_f64())),
+                Err(e) => {
+                    worker.engine.reset();
+                    if let Some((d, _)) = worker.drafter.as_mut() {
+                        d.truncate(0);
+                    }
+                    options.report(&format!("not taking up the saved prompt: {e:#}"));
+                }
+            }
+        }
+        Ok(worker)
+    }
+
+    /// Writes the marked prompt to [`prefix_file`], when it was marked where a user's
+    /// message starts and is not the one saved already.
+    fn save_prefix(&mut self) {
+        let (Some(path), Some(tokens)) = (prefix_file(), self.engine.marked()) else {
+            return;
+        };
+        let user_id = self.chat.token_id("<|message_user|>");
+        if self.saved.as_deref() == Some(tokens) || tokens.is_empty() || user_id.is_none_or(|u| tokens.contains(&u)) {
+            return;
+        }
+        let tokens = tokens.to_vec();
+        let n = tokens.len();
+        if self.drafter.as_ref().is_some_and(|(d, _)| d.len() < n) {
+            return;
+        }
+        let t = std::time::Instant::now();
+        let write = || -> anyhow::Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("tmp");
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            use std::io::Write as _;
+            w.write_all(PREFIX_MAGIC)?;
+            let fp = self.fingerprint.as_bytes();
+            w.write_all(&(fp.len() as u64).to_le_bytes())?;
+            w.write_all(fp)?;
+            w.write_all(&(n as u64).to_le_bytes())?;
+            for t in &tokens {
+                w.write_all(&t.to_le_bytes())?;
+            }
+            self.engine.save_mark(self.capacity, &mut w)?;
+            if let Some((d, _)) = &self.drafter {
+                d.save(n, &mut w)?;
+            }
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        };
+        match write() {
+            Ok(()) => {
+                eprintln!("saved the {n}-token prompt to {} in {:.1} s", path.display(), t.elapsed().as_secs_f64());
+                self.saved = Some(tokens);
+            }
+            Err(e) => eprintln!("could not save the prompt to {}: {e:#}", path.display()),
+        }
+    }
+
+    /// Takes up the prompt [`Self::save_prefix`] wrote; its token count.
+    fn load_prefix(&mut self, path: &std::path::Path) -> anyhow::Result<usize> {
+        use std::io::Read as _;
+        let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        anyhow::ensure!(&magic == PREFIX_MAGIC, "not a saved prompt");
+        let mut u64b = [0u8; 8];
+        r.read_exact(&mut u64b)?;
+        let mut fp = vec![0u8; u64::from_le_bytes(u64b) as usize];
+        r.read_exact(&mut fp)?;
+        anyhow::ensure!(fp == self.fingerprint.as_bytes(), "saved with another model, context or draft model");
+        r.read_exact(&mut u64b)?;
+        let n = u64::from_le_bytes(u64b) as usize;
+        let mut tb = vec![0u8; n * 4];
+        r.read_exact(&mut tb)?;
+        let tokens: Vec<u32> = tb.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        self.engine.load_mark(self.capacity, tokens.clone(), &mut r)?;
+        if let Some((d, _)) = self.drafter.as_mut() {
+            d.load_context(n, &mut r)?;
+        }
+        self.saved = Some(tokens);
+        Ok(n)
     }
 
     /// Answers `job`, streaming its events. A client that goes away stops the generation.
@@ -277,37 +483,74 @@ impl<'d> Worker<'d> {
         let Job {
             accepted,
             messages,
+            tools,
             effort,
             max_tokens,
             started,
             events,
         } = job;
-        let prompt = match self.prompt(&messages, effort) {
+        let prompt = match self.prompt(&messages, effort, &tools) {
             Ok(p) => p,
             Err(e) => {
                 let _ = started.send(Err(e));
                 return;
             }
         };
-        // Keep the cache only when the prompt extends it, with at least one new token to
-        // run for the next logits.
-        let shared = self
-            .engine
-            .tokens
-            .iter()
-            .zip(&prompt)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if shared < self.engine.tokens.len() || shared == prompt.len() {
-            self.engine.reset();
+        // Keep the cache when the prompt extends it, with at least one new token to run
+        // for the next logits. A conversation's next request usually does not extend
+        // it: the reply's reasoning is not sent back, and a tool call is rendered anew.
+        // It does extend the previous prompt, where the engine was marked, so the
+        // sequence goes back there rather than to the start.
+        let extends = |have: &[u32]| have.len() < prompt.len() && prompt.starts_with(have);
+        if !extends(&self.engine.tokens) {
+            let back = self.engine.marked().is_some_and(|m| extends(m));
+            if !back || self.engine.rewind_to_mark().is_err() {
+                self.engine.reset();
+            }
         }
         let cached = self.engine.len();
+        if let Some((d, _)) = self.drafter.as_mut() {
+            d.truncate(cached);
+        }
+
+        // Where to mark the prompt for the next request. A tool round's next request
+        // extends this whole prompt, so the mark goes at its end. A prompt that ends
+        // with a user's message marks where that message starts instead: the system
+        // prompt and tools before it are what the next conversation shares (a client
+        // can warm them before its user has typed anything), and a tool round after
+        // it re-reads only that message.
+        let user_id = self.chat.token_id("<|message_user|>");
+        let tool_id = self.chat.token_id("<|message_tool|>");
+        let last = |id: Option<u32>| id.and_then(|id| prompt.iter().rposition(|&t| t == id));
+        let split = match (last(user_id), last(tool_id)) {
+            (Some(u), t) if t.is_none_or(|t| u > t) && u >= cached => u,
+            _ => prompt.len(),
+        };
 
         let mut timings = Recorder::accepted_at(accepted);
         timings.begin_prompt();
         let mut logits = Vec::new();
-        for tokens in prompt[cached..].chunks(MAX_TOKENS) {
-            logits = match self.engine.step_many(device, tokens) {
+        let chunks = prompt[cached..split]
+            .chunks(MAX_TOKENS)
+            .map(|c| (c, false))
+            .chain(std::iter::once((&prompt[split..split], true)))
+            .chain(prompt[split..].chunks(MAX_TOKENS).map(|c| (c, false)));
+        for (tokens, mark_here) in chunks {
+            if mark_here {
+                if split < prompt.len() {
+                    if let Err(e) = self.engine.mark() {
+                        eprintln!("could not mark the prompt for the next request: {e:#}");
+                    }
+                }
+                continue;
+            }
+            let stepped = self.engine.step_many(device, tokens).and_then(|l| {
+                if let Some((d, _)) = self.drafter.as_mut() {
+                    d.append(device, &self.engine.last_taps, tokens.len())?;
+                }
+                Ok(l)
+            });
+            logits = match stepped {
                 Ok(l) => l,
                 Err(e) => {
                     self.engine.reset();
@@ -317,6 +560,11 @@ impl<'d> Worker<'d> {
             };
         }
         timings.end_prompt(prompt.len() - cached, cached);
+        if split == prompt.len() {
+            if let Err(e) = self.engine.mark() {
+                eprintln!("could not mark the prompt for the next request: {e:#}");
+            }
+        }
         if started.send(Ok(())).is_err() {
             return;
         }
@@ -325,40 +573,172 @@ impl<'d> Worker<'d> {
         let limit = max_tokens.map_or(room, |n| (n as usize).min(room));
         let send = |e: Result<ChatEvent>| events.unbounded_send(e).is_ok();
         let mut out: Vec<u32> = Vec::new();
-        let mut shown = 0usize;
+        // The reply is messages on channels: `<|content_thinking|>` opens the
+        // reasoning and `<|content_text|>` the answer. Each channel's tokens are
+        // decoded apart, reasoning sent as `reasoning` and the rest as `content`.
+        let thinking_id = self.chat.token_id("<|content_thinking|>");
+        let text_id = self.chat.token_id("<|content_text|>");
+        let mut thinking = false;
+        // The model often reasons far past its effort level, and the whole context is
+        // small, so long reasoning crowds out the call or answer it was working toward.
+        // Past a budget set by the effort, the reasoning message is closed for it
+        // (`<|end_message|>` fed in) and the model goes on to act.
+        let think_budget = think_budget(effort);
+        let mut think_n = 0usize;
+        let mut channels: [(Vec<u32>, usize); 2] = [(Vec::new(), 0), (Vec::new(), 0)];
+        // A tool call is its own message: `<|message_model|>`, the function's name,
+        // `<|content_invoke_tool_json|>`, then `{"name": ..., "args": {...}}` up to
+        // `<|end_message|>`. The tokens after a `<|message_model|>` are held until it is
+        // clear whether they name a call or open ordinary channels.
+        let invoke_id = self.chat.token_id("<|content_invoke_tool_json|>");
+        let end_message_id = self.chat.token_id("<|end_message|>");
+        let turn_id = self.chat.token_id("<|message_model|>");
+        let mut held: Option<Vec<u32>> = None;
+        let mut call: Option<Vec<u32>> = None;
+        let mut call_name = String::new();
+        let mut calls = 0u32;
+        let call_tag = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        // Tokens a speculative step already checked and put in the cache, still to go
+        // through the loop below as if each had been stepped.
+        let mut queued: std::collections::VecDeque<u32> = Default::default();
         let outcome = loop {
-            let tok = self.engine.pick(&logits);
+            let from_queue = !queued.is_empty();
+            let tok = queued.pop_front().unwrap_or_else(|| self.engine.pick(&logits));
             timings.token();
             out.push(tok);
+            let in_call = if let Some(ids) = call.as_mut() {
+                if Some(tok) == end_message_id {
+                    let raw = match self.chat.decode_visible(ids) {
+                        Ok(t) => t,
+                        Err(e) => break Err(Error::Tokenizer(format!("{e:#}"))),
+                    };
+                    let (name, input) = read_call(&raw, &call_name);
+                    let delta = Delta {
+                        tool_calls: vec![ToolCallDelta {
+                            index: calls,
+                            id: Some(format!("call_{call_tag}_{calls}")),
+                            name: Some(name),
+                            kind: Some(ToolCallKind::Function),
+                            input,
+                        }],
+                        ..Delta::default()
+                    };
+                    if !send(Ok(ChatEvent::Delta { index: 0, delta })) {
+                        return;
+                    }
+                    calls += 1;
+                    call = None;
+                } else {
+                    ids.push(tok);
+                }
+                true
+            } else if let Some(h) = held.as_mut() {
+                if Some(tok) == invoke_id {
+                    call_name = self.chat.decode_visible(h).unwrap_or_default().trim().to_owned();
+                    held = None;
+                    call = Some(Vec::new());
+                    true
+                } else if Some(tok) == thinking_id || Some(tok) == text_id || h.len() >= 16 {
+                    held = None;
+                    false
+                } else {
+                    h.push(tok);
+                    true
+                }
+            } else if Some(tok) == turn_id {
+                held = Some(Vec::new());
+                true
+            } else {
+                false
+            };
+            if in_call {
+                // Nothing to show for these tokens.
+            } else if Some(tok) == thinking_id {
+                thinking = true;
+                think_n = 0;
+            } else if Some(tok) == text_id {
+                thinking = false;
+            }
+            let (ids, shown) = &mut channels[usize::from(thinking)];
+            if !in_call {
+                ids.push(tok);
+            }
             // Decoded whole each time, as a token can end partway through a character.
-            let text = match self.chat.decode_visible(&out) {
+            let text = match self.chat.decode_visible(ids) {
                 Ok(t) => t,
                 Err(e) => break Err(Error::Tokenizer(format!("{e:#}"))),
             };
-            if text.len() > shown && text.is_char_boundary(shown) {
-                let delta = ChatEvent::Delta {
-                    index: 0,
-                    delta: Delta {
-                        content: Some(text[shown..].to_owned()),
-                        ..Delta::default()
-                    },
+            if text.len() > *shown && text.is_char_boundary(*shown) {
+                let piece = Some(text[*shown..].to_owned());
+                let delta = if thinking {
+                    Delta { reasoning: piece, ..Delta::default() }
+                } else {
+                    Delta { content: piece, ..Delta::default() }
                 };
-                if !send(Ok(delta)) {
+                if !send(Ok(ChatEvent::Delta { index: 0, delta })) {
                     // The client went away: stop generating.
                     return;
                 }
-                shown = text.len();
+                *shown = text.len();
             }
             if tok == self.chat.eos {
-                break Ok(ChatFinishReason::Stop);
+                break Ok(if calls > 0 { ChatFinishReason::ToolCalls } else { ChatFinishReason::Stop });
             }
             if out.len() >= limit {
                 break Ok(ChatFinishReason::Length);
             }
-            logits = match self.engine.step(device, tok) {
+            if from_queue {
+                // Already in the cache; the drafts were capped so none crosses the
+                // thinking budget.
+                if thinking && !in_call {
+                    think_n += 1;
+                }
+                continue;
+            }
+            // Drafts may not run past the reply's limit, the context, or the point
+            // where the thinking budget closes the reasoning.
+            let mut drafts = self.drafter.as_ref().map_or(0, |(_, k)| *k);
+            drafts = drafts.min(limit.saturating_sub(out.len() + 1));
+            drafts = drafts.min(self.capacity.saturating_sub(self.engine.len() + 1));
+            if let (true, Some(budget)) = (thinking && !in_call, think_budget) {
+                drafts = drafts.min(budget.saturating_sub(think_n + 2));
+            }
+            let stepped = match self.drafter.as_mut() {
+                Some((d, _)) => (|| -> anyhow::Result<Vec<f32>> {
+                    d.truncate(self.engine.len());
+                    let draft = d.draft(device, &mut self.engine, tok, drafts)?;
+                    let (ok, l) = self.engine.step_speculative(device, tok, &draft)?;
+                    d.append(device, &self.engine.last_taps, 1 + ok.len())?;
+                    queued.extend(ok);
+                    Ok(l)
+                })(),
+                None => self.engine.step(device, tok),
+            };
+            logits = match stepped {
                 Ok(l) => l,
                 Err(e) => break Err(Error::Inference(format!("{e:#}"))),
             };
+            if thinking && !in_call {
+                think_n += 1;
+                if let (Some(budget), Some(end)) = (think_budget, end_message_id) {
+                    if think_n >= budget && out.len() + 1 < limit && queued.is_empty() {
+                        thinking = false;
+                        out.push(end);
+                        let stepped = self.engine.step(device, end).and_then(|l| {
+                            if let Some((d, _)) = self.drafter.as_mut() {
+                                d.append(device, &self.engine.last_taps, 1)?;
+                            }
+                            Ok(l)
+                        });
+                        logits = match stepped {
+                            Ok(l) => l,
+                            Err(e) => break Err(Error::Inference(format!("{e:#}"))),
+                        };
+                    }
+                }
+            }
         };
         match outcome {
             Ok(reason) => {
@@ -370,6 +750,7 @@ impl<'d> Worker<'d> {
                     cached_prompt_tokens: count(cached),
                     ..ChatUsage::default()
                 })));
+                self.save_prefix();
             }
             Err(e) => {
                 // The cache holds a partial reply nobody will extend.
@@ -380,10 +761,10 @@ impl<'d> Worker<'d> {
     }
 
     /// The prompt's token ids, refused if it leaves no room in the context for a reply.
-    fn prompt(&self, messages: &Value, effort: Option<&str>) -> Result<Vec<u32>> {
+    fn prompt(&self, messages: &Value, effort: Option<&str>, tools: &Value) -> Result<Vec<u32>> {
         let prompt = self
             .chat
-            .prompt(messages, effort)
+            .prompt_with_tools(messages, effort, tools)
             .map_err(|e| Error::InvalidRequest(format!("rendering the chat template: {e:#}")))?;
         if prompt.len() >= self.capacity {
             return Err(Error::InvalidRequest(format!(
@@ -394,6 +775,56 @@ impl<'d> Worker<'d> {
             )));
         }
         Ok(prompt)
+    }
+}
+
+/// A call's function name and JSON arguments from what the model wrote after
+/// `<|content_invoke_tool_json|>`: `{"name": ..., "args": {...}}`. A small model gets
+/// the shape slightly wrong at times (an unbalanced closing brace, or an argument
+/// beside `args` rather than in it), so those are mended; `fallback` is the name that
+/// opened the call's message.
+fn read_call(raw: &str, fallback: &str) -> (String, String) {
+    let text = raw.trim();
+    let parsed = serde_json::from_str::<Value>(text).ok().or_else(|| {
+        // Drop unbalanced closing braces from the end, one at a time.
+        let mut t = text;
+        while let Some(shorter) = t.strip_suffix('}') {
+            t = shorter.trim_end();
+            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                return Some(v);
+            }
+        }
+        None
+    });
+    let Some(Value::Object(mut obj)) = parsed else {
+        return (fallback.to_owned(), text.to_owned());
+    };
+    let name = match obj.remove("name") {
+        Some(Value::String(n)) if !n.is_empty() => n,
+        _ => fallback.to_owned(),
+    };
+    let mut args = match obj.remove("args") {
+        Some(Value::Object(a)) => a,
+        _ => serde_json::Map::new(),
+    };
+    // Anything else at the top level was meant as an argument.
+    for (k, v) in obj {
+        args.entry(k).or_insert(v);
+    }
+    (name, Value::Object(args).to_string())
+}
+
+/// How many tokens of reasoning a reply may spend before its reasoning is closed,
+/// by effort; none at `high` and above. A request that names no effort gets
+/// `medium`'s: clients such as OpenCode send none, and greedy decoding can loop in
+/// its reasoning without end.
+fn think_budget(effort: Option<&str>) -> Option<usize> {
+    match effort.unwrap_or("medium") {
+        "none" => Some(32),
+        "minimal" => Some(64),
+        "low" => Some(160),
+        "medium" => Some(400),
+        _ => None,
     }
 }
 
