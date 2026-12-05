@@ -31,7 +31,7 @@ espeak = ["piper", "dep:unicode-normalization"]
 # The backend Piper compiles and runs on. Pick one, with `piper`.
 cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda"]
 x86 = ["teeny-test?/x86", "teeny-kernels?/x86"]
-xpu = ["teeny-test?/xpu", "teeny-kernels?/xpu"]
+xpu = ["teeny-test?/xpu", "teeny-kernels?/xpu", "dep:teeny-xpu"]
 
 [dependencies]
 futures = { workspace = true }
@@ -51,6 +51,8 @@ teeny-kernels = { workspace = true, default-features = false, features = ["train
 # Compiles and runs Piper's graphs (`RuntimeModel`), as teeny-llm's models do.
 teeny-test = { path = "../../testing/teeny-test", version = "0.3.2", optional = true }
 unicode-normalization = { version = "0.1.25", optional = true }
+# Piper's SYCL (XMX) kernels on Intel GPUs, with `xpu`.
+teeny-xpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -493,6 +493,13 @@ impl Gpu {
                 let text = CStr::from_ptr(text.as_ptr()).to_string_lossy();
                 bail!("building {name} for the GPU failed ({rc:#x}): {text}");
             }
+            if std::env::var_os("TEENY_XPU_BUILD_LOG").is_some() && !log.is_null() {
+                let mut size = 0usize;
+                (self.api.zeModuleBuildLogGetString)(log, &mut size, std::ptr::null_mut());
+                let mut text = vec![0i8; size.max(1)];
+                (self.api.zeModuleBuildLogGetString)(log, &mut size, text.as_mut_ptr());
+                eprintln!("build log for {name}: {}", CStr::from_ptr(text.as_ptr()).to_string_lossy());
+            }
             let kdesc = KernelDesc { stype: STYPE_KERNEL_DESC, p_next: std::ptr::null(), flags: 0, name: cname.as_ptr() };
             let mut kernel = std::ptr::null_mut();
             check((self.api.zeKernelCreate)(module, &kdesc, &mut kernel), "zeKernelCreate")?;

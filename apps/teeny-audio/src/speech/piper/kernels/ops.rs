@@ -177,7 +177,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for Conv1dOp<D> {
             "conv1d_tiled_forward".to_string(),
             kernel.source,
             "entry_point".to_string(),
-            Arc::new(Conv1dRuntimeOp { conv: c.clone() }),
+            Arc::new(Conv1dRuntimeOp { conv: c.clone(), native: sycl_conv1d(c) }),
         ))
     }
 }
@@ -185,11 +185,37 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for Conv1dOp<D> {
 /// Runtime dispatch for [`Conv1dOp`].
 pub struct Conv1dRuntimeOp {
     conv: Conv1d,
+    /// The SYCL kernel's program directory, when it runs instead of the Triton kernel.
+    native: Option<std::path::PathBuf>,
+}
+
+/// With `PIPER_SYCL=1` on an Intel GPU, `sycl/piper_conv1d.cpp` (XMX, bf16 in three parts) for
+/// convolutions whose channel counts are multiples of 32. Off by default: it matches the Triton
+/// kernel's accuracy but is 15-90% slower on the Arc B390 (staging-bound, not math-bound).
+#[cfg(all(feature = "xpu", not(feature = "x86")))]
+fn sycl_conv1d(c: &Conv1d) -> Option<std::path::PathBuf> {
+    if !std::env::var("PIPER_SYCL").is_ok_and(|v| v == "1") || c.c_in % 32 != 0 || c.c_out % 32 != 0 {
+        return None;
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sycl");
+    match teeny_xpu::native::kernel_in(&dir, "piper_conv1d") {
+        Ok(program) => Some(program),
+        Err(e) => panic!("piper_conv1d: compiling the SYCL kernel: {e:#} (unset PIPER_SYCL to skip it)"),
+    }
+}
+
+#[cfg(not(all(feature = "xpu", not(feature = "x86"))))]
+fn sycl_conv1d(_: &Conv1d) -> Option<std::path::PathBuf> {
+    None
 }
 
 impl RuntimeOp for Conv1dRuntimeOp {
     fn writes_whole_output(&self) -> bool {
         true
+    }
+
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        self.native.clone()
     }
 
     fn n_activation_inputs(&self) -> usize {
@@ -240,6 +266,12 @@ impl RuntimeOp for Conv1dRuntimeOp {
         visitor.visit_i32(c.c_in as i32);
         visitor.visit_i32(c.c_out as i32);
         visitor.visit_f32(c.pre.slope());
+        if self.native.is_some() {
+            // The SYCL kernel takes the shape the Triton kernel has as constants.
+            visitor.visit_i32(c.width as i32);
+            visitor.visit_i32(c.dilation as i32);
+            visitor.visit_i32(c.post() + if c.pre == Pre::None { 0 } else { 8 });
+        }
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {

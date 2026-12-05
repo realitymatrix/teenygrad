@@ -592,3 +592,96 @@ fn test_speaks_text() {
         println!("  wrote {}", path.display());
     }
 }
+
+/// Times one convolution shape (`cargo test ... bench_conv -- --ignored`): `reps` runs of a
+/// graph of `reps` chained same-shaped convolutions would measure launches too, so this is one
+/// conv per graph, run 20 times after a warm-up; prints the mean.
+fn time_conv(c_in: usize, c_out: usize, k: usize, dil: usize, len: usize, residual: bool) -> f32 {
+    let one = time_chain(c_in, c_out, k, dil, len, residual, 1);
+    let nine = time_chain(c_in, c_out, k, dil, len, residual, 9);
+    let ms = (nine - one) / 8.0;
+    let gflop = 2.0 * (len * c_in * c_out * k) as f32 / 1e9;
+    println!("conv {c_in:3} -> {c_out:3}, K={k} dil={dil}, len {len:6}: {ms:7.3} ms each, {:6.1} GFLOP/s (one conv and its copies: {one:.2} ms)", gflop / ms * 1e3);
+    ms
+}
+
+/// Mean time of a graph of `n` chained convolutions (`C_in == C_out` past the first).
+fn time_chain(c_in: usize, c_out: usize, k: usize, dil: usize, len: usize, residual: bool, n: usize) -> f32 {
+    let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(c_in)]);
+    let mut out = input.clone();
+    for i in 0..n {
+        let ci = if i == 0 { c_in } else { c_out };
+        let mut conv = Conv1d::new(ci, c_out, k, dil).pre(Pre::LeakyRelu(0.1));
+        if residual && ci == c_out {
+            conv = conv.residual();
+        }
+        out = out.record_custom(CustomData::new(Conv1dOp::<f32>::new(conv)), &[], None).named(format!("op{i}"));
+    }
+    let graph: &Graph = &graph.borrow();
+    let lowering = TritonLowering::new();
+    let (_, graph_to_dag) = lowering.lower_with_mapping(graph, LoweringMode::Inference).unwrap();
+    let device = runtime::open().unwrap();
+    let target = runtime::default_target(&device).unwrap();
+    let mut model = RuntimeModel::compile(&device, graph, &lowering, LoweringMode::Inference, &target, len, false).unwrap();
+    let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
+    for (_, node, idx) in &slots {
+        let n: usize = model.param_shape(*node, *idx).unwrap().iter().product();
+        model.load_param_f32(*node, *idx, &values(n, 3)).unwrap();
+    }
+    let x = values(len * c_in, 1);
+    let ids = [graph_to_dag[out.node_id]];
+    let _ = model.run(&device, &[&x], &ids).unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        let _ = model.run(&device, &[&x], &ids).unwrap();
+    }
+    started.elapsed().as_secs_f32() * 1e3 / 20.0
+}
+
+/// One shape, `PIPER_BENCH=c_in,c_out,k,dil,len` (with `TEENY_XPU_TIMING` for GPU time).
+#[test]
+#[ignore]
+fn bench_conv() {
+    let s: Vec<usize> = std::env::var("PIPER_BENCH").unwrap_or("64,64,5,2,18688".into()).split(',').map(|v| v.parse().unwrap()).collect();
+    time_chain(s[0], s[1], s[2], s[3], s[4], s[0] == s[1], 1);
+}
+
+/// Shapes the Intel GPU's SYCL convolution takes (channels multiples of 32), against the formula:
+/// residual with dilation, and tanh with a leaky ReLU before, at lengths that are not tile
+/// multiples.
+#[test]
+fn test_conv1d_matrix_shapes_match_a_host_convolution() {
+    for (c_in, c_out, k, dil, t_len, residual, tanh) in [(64, 64, 5, 2, 77, true, false), (32, 96, 3, 1, 50, false, true), (192, 384, 5, 1, 33, false, false)] {
+        let slope = 0.1f32;
+        let x = values(t_len * c_in, 11);
+        let w = values(k * c_in * c_out, 12);
+        let b = values(c_out, 13);
+        let mut conv = Conv1d::new(c_in, c_out, k, dil).pre(Pre::LeakyRelu(slope));
+        if residual {
+            conv = conv.residual();
+        }
+        if tanh {
+            conv = conv.tanh();
+        }
+        let got = run_one(c_in, t_len, CustomData::new(Conv1dOp::<f32>::new(conv)), false, &x, &[&w, &b]);
+        let pad = dil * (k - 1) / 2;
+        let mut want = vec![0.0f32; t_len * c_out];
+        for t in 0..t_len {
+            for co in 0..c_out {
+                let mut acc = b[co] + if residual { x[t * c_in + co] } else { 0.0 };
+                for kk in 0..k {
+                    let src = t as isize + (kk * dil) as isize - pad as isize;
+                    if (0..t_len as isize).contains(&src) {
+                        for ci in 0..c_in {
+                            acc += w[(kk * c_in + ci) * c_out + co] * leaky(x[src as usize * c_in + ci], slope);
+                        }
+                    }
+                }
+                want[t * c_out + co] = if tanh { acc.tanh() } else { acc };
+            }
+        }
+        let err = worst(&got, &want);
+        println!("conv1d {c_in}->{c_out} K={k} dil={dil} len {t_len}: worst relative error {err:.2e}");
+        assert!(err < 1e-5, "conv1d {c_in}->{c_out}: worst relative error {err}");
+    }
+}

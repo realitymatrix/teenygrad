@@ -42,13 +42,21 @@ fn bin() -> PathBuf {
     )
 }
 
-/// The program directory (`kernel.spv`, `kernel.json`) for the SYCL kernel `name`,
-/// compiling it on first use. Cached under the kernel cache by the source's hash.
+/// The program directory (`kernel.spv`, `kernel.json`) for teeny-xpu's own SYCL kernel
+/// `name` (`sycl/<name>.cpp`), compiling it on first use.
 pub fn kernel(name: &str) -> Result<PathBuf> {
+    kernel_in(&sycl_dir(), name)
+}
+
+/// The program directory for the SYCL kernel `<dir>/<name>.cpp` (with `<name>.json`), for
+/// kernels that live with the app that uses them. Compiled on first use and cached under
+/// the kernel cache by the source's hash. XMX (`joint_matrix`) kernels work: the
+/// cooperative-matrix and TF32 SPIR-V extensions are enabled.
+pub fn kernel_in(dir: &Path, name: &str) -> Result<PathBuf> {
     static BUILDING: Mutex<()> = Mutex::new(());
     let _one = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let src = sycl_dir().join(format!("{name}.cpp"));
-    let spec = sycl_dir().join(format!("{name}.json"));
+    let src = dir.join(format!("{name}.cpp"));
+    let spec = dir.join(format!("{name}.json"));
     let source = std::fs::read(&src).with_context(|| format!("reading {src:?}"))?;
     let spec_text = std::fs::read(&spec).with_context(|| format!("reading {spec:?}"))?;
     let hash = {
@@ -77,7 +85,10 @@ pub fn kernel(name: &str) -> Result<PathBuf> {
         "compiling",
         &src,
     )?;
-    run(Command::new(bin().join("llvm-spirv")).arg(&bc).arg("-o").arg(&spv), "translating", &src)?;
+    run(
+        Command::new(bin().join("llvm-spirv"))
+            .arg("--spirv-ext=+SPV_KHR_cooperative_matrix,+SPV_INTEL_joint_matrix,+SPV_INTEL_tensor_float32_conversion")
+            .arg(&bc).arg("-o").arg(&spv), "translating", &src)?;
     let text = Command::new(bin().join("llvm-spirv")).arg("-to-text").arg(&spv).arg("-o").arg("-").output()?;
     let text = String::from_utf8_lossy(&text.stdout);
     let wanted = format!("__sycl_kernel_{name}");
