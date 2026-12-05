@@ -25,6 +25,8 @@
 mod echo;
 #[cfg(feature = "piper")]
 pub mod piper;
+#[cfg(feature = "vosk")]
+pub mod vosk;
 
 pub use echo::EchoSpeechModel;
 
