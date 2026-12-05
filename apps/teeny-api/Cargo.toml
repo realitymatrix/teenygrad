@@ -29,6 +29,9 @@ image = ["dep:teeny-image"]
 # Piper voices for speech (text through libespeak-ng), on the backend picked with `x86` or
 # `xpu`: `--features piper,xpu`, then `--piper-voice ru_RU-irina-medium`.
 piper = ["audio", "teeny-audio/espeak"]
+# Vosk's Russian voices (ruBert, Matcha, Vocos) on Piper's kernels and backend:
+# `--features vosk,xpu`, then `--vosk-model vosk-model-tts-ru-0.9-multi`.
+vosk = ["piper", "teeny-audio/vosk"]
 functiongemma3 = ["llm", "teeny-llm/functiongemma3"]
 inkling2 = ["llm", "teeny-llm/inkling2"]
 cuda = ["teeny-llm?/cuda"]
