@@ -26,13 +26,16 @@ llm = ["dep:teeny-llm"]
 audio = ["dep:teeny-audio"]
 # Image generations, edits and variations, served by teeny-image models.
 image = ["dep:teeny-image"]
+# Piper voices for speech (text through libespeak-ng), on the backend picked with `x86` or
+# `xpu`: `--features piper,xpu`, then `--piper-voice ru_RU-irina-medium`.
+piper = ["audio", "teeny-audio/espeak"]
 functiongemma3 = ["llm", "teeny-llm/functiongemma3"]
 inkling2 = ["llm", "teeny-llm/inkling2"]
 cuda = ["teeny-llm?/cuda"]
 riscv = ["teeny-llm?/riscv"]
 qemu = ["teeny-llm?/qemu"]
-x86 = ["teeny-llm?/x86"]
-xpu = ["teeny-llm?/xpu"]
+x86 = ["teeny-llm?/x86", "teeny-audio?/x86"]
+xpu = ["teeny-llm?/xpu", "teeny-audio?/xpu"]
 
 [dependencies]
 teeny-llm = { workspace = true, optional = true }
