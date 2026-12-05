@@ -23,6 +23,8 @@
 //! [`EchoSpeechModel`] is the reference implementation.
 
 mod echo;
+#[cfg(feature = "piper")]
+pub mod piper;
 
 pub use echo::EchoSpeechModel;
 
